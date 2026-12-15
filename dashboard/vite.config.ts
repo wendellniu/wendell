@@ -26,4 +26,21 @@ export default defineConfig({
       },
     },
   },
+  preview: {
+    proxy: {
+      "/api/v1": {
+        target: backendTarget,
+        changeOrigin: true,
+      },
+      "/paper": {
+        target: paperBackendTarget,
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/paper/, ""),
+      },
+      "/health": {
+        target: backendTarget,
+        changeOrigin: true,
+      },
+    },
+  },
 });
