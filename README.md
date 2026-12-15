@@ -63,6 +63,8 @@ npm run build
 
 > CORS：若前端与后端不同源，生产环境需配置 FastAPI CORS 中间件；本地开发使用 Vite 代理可规避。
 
+部署、备份、监控、回滚与密钥轮换流程见 `docs/deployment.md`。
+
 ## Market data
 
 - `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches Binance spot candles through the adapter.
