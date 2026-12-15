@@ -263,6 +263,32 @@ export type CredentialStatus = {
   updated_at: string | null;
 };
 
+export type LLMProviderType = "openai" | "anthropic" | "azure_openai" | "openai_compatible";
+
+export type LLMProviderTemplate = {
+  id: LLMProviderType;
+  label: string;
+  default_model: string;
+  default_api_base_url: string;
+};
+
+export const LOCAL_LLM_PROVIDERS: LLMProviderTemplate[] = [
+  { id: "openai", label: "OpenAI", default_model: "gpt-4.1-mini", default_api_base_url: "https://api.openai.com/v1" },
+  { id: "anthropic", label: "Anthropic", default_model: "claude-sonnet-4-5", default_api_base_url: "https://api.anthropic.com" },
+  { id: "azure_openai", label: "Azure OpenAI", default_model: "gpt-4.1-mini", default_api_base_url: "https://your-resource-name.openai.azure.com/openai/deployments/your-deployment" },
+  { id: "openai_compatible", label: "OpenAI Compatible", default_model: "gpt-4.1-mini", default_api_base_url: "https://your-provider.example.com/v1" },
+];
+
+export type LLMConfigStatus = {
+  configured: boolean;
+  provider: LLMProviderType | null;
+  model: string | null;
+  api_base_url: string | null;
+  enabled: boolean;
+  key_id: string | null;
+  updated_at: string | null;
+};
+
 export async function fetchCredentialStatus(baseUrl: string) {
   return requestJson<CredentialStatus>(`${healthPath(baseUrl)}/api/v1/credentials/status`, {}, 1);
 }
@@ -311,5 +337,63 @@ export async function saveEncryptedCredentials(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ciphertext: toBase64(new Uint8Array(ciphertext)) }),
+  });
+}
+
+export async function fetchLLMProviders(baseUrl: string) {
+  return requestJson<LLMProviderTemplate[]>(`${healthPath(baseUrl)}/api/v1/llm/providers`, {}, 1);
+}
+
+export async function fetchLLMPublicKey(baseUrl: string) {
+  return requestJson<{ key_id: string; public_key: string }>(
+    `${healthPath(baseUrl)}/api/v1/llm/public-key`,
+    {},
+    1,
+  );
+}
+
+export async function fetchLLMConfig(baseUrl: string) {
+  return requestJson<LLMConfigStatus>(`${healthPath(baseUrl)}/api/v1/llm/config`, {}, 1);
+}
+
+async function encryptWithPublicKey(publicKeyPem: string, plaintext: string) {
+  const key = await crypto.subtle.importKey(
+    "spki",
+    pemToDer(publicKeyPem),
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    false,
+    ["encrypt"],
+  );
+  const ciphertext = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, key, new TextEncoder().encode(plaintext));
+  return toBase64(new Uint8Array(ciphertext));
+}
+
+export async function saveLLMConfig(
+  baseUrl: string,
+  config: {
+    provider: LLMProviderType;
+    model: string;
+    api_base_url: string;
+    enabled: boolean;
+    api_key?: string;
+  },
+) {
+  const { public_key } = await fetchLLMPublicKey(baseUrl);
+  return requestJson<LLMConfigStatus>(`${healthPath(baseUrl)}/api/v1/llm/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      provider: config.provider,
+      model: config.model,
+      api_base_url: config.api_base_url,
+      enabled: config.enabled,
+      encrypted_api_key: config.api_key ? await encryptWithPublicKey(public_key, JSON.stringify({ api_key: config.api_key })) : undefined,
+    }),
+  });
+}
+
+export async function clearLLMConfig(baseUrl: string) {
+  return requestJson<{ cleared: boolean }>(`${healthPath(baseUrl)}/api/v1/llm/config`, {
+    method: "DELETE",
   });
 }

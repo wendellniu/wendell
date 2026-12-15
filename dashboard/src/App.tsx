@@ -16,6 +16,11 @@ import {
   fetchPaperRiskEvents,
   fetchCredentialStatus,
   saveEncryptedCredentials,
+  fetchLLMProviders,
+  fetchLLMConfig,
+  saveLLMConfig,
+  clearLLMConfig,
+  LOCAL_LLM_PROVIDERS,
   fetchRiskEvents,
   fetchSignals,
   fetchStrategies,
@@ -32,6 +37,9 @@ import {
   type PaperPosition,
   type PaperRiskEvent,
   type CredentialStatus,
+  type LLMConfigStatus,
+  type LLMProviderTemplate,
+  type LLMProviderType,
   type RiskEvent,
   type Signal,
   type StrategyState,
@@ -138,6 +146,13 @@ export default function App() {
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
   const [credentialStatus, setCredentialStatus] = useState<LoadState<CredentialStatus>>({ state: "empty" });
+  const [llmStatus, setLLMStatus] = useState<LoadState<LLMConfigStatus>>({ state: "empty" });
+  const [llmProviders, setLLMProviders] = useState<LLMProviderTemplate[]>([]);
+  const [llmProvider, setLLMProvider] = useState<LLMProviderType>("openai_compatible");
+  const [llmModel, setLLMModel] = useState("gpt-4.1-mini");
+  const [llmApiBaseUrl, setLLMApiBaseUrl] = useState("https://api.openai.com/v1");
+  const [llmApiKey, setLLMApiKey] = useState("");
+  const [llmEnabled, setLLMEnabled] = useState(true);
   const [selectedCandleTime, setSelectedCandleTime] = useState<number | null>(null);
   const [showAlerts, setShowAlerts] = useState(false);
 
@@ -320,6 +335,28 @@ export default function App() {
         const status = (error as { status?: number }).status;
         setCredentialStatus(status === 404 ? { state: "empty" } : { state: "error", message: errorMessage(error) });
         if (status !== 404) appendLog("error", `凭据状态加载失败：${errorMessage(error)}`);
+      }
+    })();
+  }, [appendLog, settings.apiBaseUrl]);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        setLLMProviders(await fetchLLMProviders(settings.apiBaseUrl));
+      } catch {
+        setLLMProviders(LOCAL_LLM_PROVIDERS);
+      }
+    })();
+  }, [appendLog, settings.apiBaseUrl]);
+
+  useEffect(() => {
+    void (async () => {
+      setLLMStatus({ state: "loading" });
+      try {
+        setLLMStatus({ state: "ready", data: await fetchLLMConfig(settings.apiBaseUrl) });
+      } catch (error) {
+        setLLMStatus({ state: "error", message: errorMessage(error) });
+        appendLog("error", `LLM 配置状态加载失败：${errorMessage(error)}`);
       }
     })();
   }, [appendLog, settings.apiBaseUrl]);
@@ -836,6 +873,84 @@ export default function App() {
                     }
                   })();
                 }}>加密保存</button>
+              </div>
+              <div className="col-span-2 mt-2 rounded border border-zinc-800 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-zinc-200">LLM Provider（密钥加密传输）</span>
+                  {llmStatus.state === "ready" && (
+                    <span className={llmStatus.data.configured ? "text-emerald-400" : "text-zinc-400"}>
+                      {llmStatus.data.configured ? (llmStatus.data.enabled ? "已启用" : "已配置") : "未配置"}
+                    </span>
+                  )}
+                </div>
+                {llmStatus.state === "ready" && llmStatus.data.configured && (
+                  <p className="mt-1 text-xs text-zinc-500">
+                    {llmStatus.data.provider} · {llmStatus.data.model} · {llmStatus.data.api_base_url} · {llmStatus.data.enabled ? "已启用" : "未启用"}
+                  </p>
+                )}
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <label className="text-zinc-400">
+                    <span className="mb-1 block">Provider</span>
+                    <select className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmProvider} onChange={(event) => {
+                      const selected = llmProviders.find((item) => item.id === event.target.value);
+                      if (!selected) return;
+                      setLLMProvider(selected.id);
+                      setLLMModel(selected.default_model);
+                      setLLMApiBaseUrl(selected.default_api_base_url);
+                    }}>
+                      {llmProviders.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+                    </select>
+                  </label>
+                  <label className="text-zinc-400">
+                    <span className="mb-1 block">模型</span>
+                    <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmModel} onChange={(event) => setLLMModel(event.target.value)} />
+                  </label>
+                  <label className="col-span-2 text-zinc-400">
+                    <span className="mb-1 block">API 地址</span>
+                    <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmApiBaseUrl} onChange={(event) => setLLMApiBaseUrl(event.target.value)} />
+                  </label>
+                  <label className="col-span-2 text-zinc-400">
+                    <span className="mb-1 block">API Key（保存后清空且不再返回）</span>
+                    <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" type="password" value={llmApiKey} onChange={(event) => setLLMApiKey(event.target.value)} />
+                  </label>
+                </div>
+                <div className="mt-2 flex items-center justify-between">
+                  <label className="flex items-center gap-2 text-zinc-300">
+                    <input type="checkbox" checked={llmEnabled} onChange={(event) => setLLMEnabled(event.target.checked)} />
+                    启用 LLM 决策链
+                  </label>
+                  <div className="flex gap-2">
+                    <button type="button" className="h-8 rounded bg-zinc-800 px-3 disabled:opacity-40" disabled={llmStatus.state !== "ready" || !llmStatus.data.configured} onClick={() => {
+                      void (async () => {
+                        try {
+                          await clearLLMConfig(settings.apiBaseUrl);
+                          setLLMStatus({ state: "ready", data: await fetchLLMConfig(settings.apiBaseUrl) });
+                          appendLog("info", "LLM 配置已清除");
+                        } catch (error) {
+                          appendLog("error", `LLM 配置清除失败：${errorMessage(error)}`);
+                        }
+                      })();
+                    }}>清除</button>
+                    <button type="button" className="h-8 rounded bg-zinc-800 px-3 disabled:opacity-40" disabled={!llmModel || !llmApiBaseUrl || (!llmApiKey && llmStatus.state !== "ready")} onClick={() => {
+                      void (async () => {
+                        try {
+                          const status = await saveLLMConfig(settings.apiBaseUrl, {
+                            provider: llmProvider,
+                            model: llmModel,
+                            api_base_url: llmApiBaseUrl,
+                            enabled: llmEnabled,
+                            api_key: llmApiKey || undefined,
+                          });
+                          setLLMStatus({ state: "ready", data: status });
+                          setLLMApiKey("");
+                          appendLog("info", "LLM 配置已加密保存");
+                        } catch (error) {
+                          appendLog("error", `LLM 配置保存失败：${errorMessage(error)}`);
+                        }
+                      })();
+                    }}>加密保存</button>
+                  </div>
+                </div>
               </div>
             </div>
             <div className="mt-4 flex justify-end gap-2">
