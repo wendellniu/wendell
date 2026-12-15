@@ -14,6 +14,8 @@ import {
   fetchPaperAccountSummary,
   fetchPaperPositions,
   fetchPaperRiskEvents,
+  fetchCredentialStatus,
+  saveEncryptedCredentials,
   fetchRiskEvents,
   fetchSignals,
   fetchStrategies,
@@ -29,6 +31,7 @@ import {
   type PaperOrderResponse,
   type PaperPosition,
   type PaperRiskEvent,
+  type CredentialStatus,
   type RiskEvent,
   type Signal,
   type StrategyState,
@@ -132,6 +135,10 @@ export default function App() {
   const [orderId, setOrderId] = useState("");
   const [bottomTab, setBottomTab] = useState<BottomTab>("orders");
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [apiKey, setApiKey] = useState("");
+  const [apiSecret, setApiSecret] = useState("");
+  const [credentialStatus, setCredentialStatus] = useState<LoadState<CredentialStatus>>({ state: "empty" });
+  const [selectedCandleTime, setSelectedCandleTime] = useState<number | null>(null);
   const [showAlerts, setShowAlerts] = useState(false);
 
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
@@ -156,6 +163,10 @@ export default function App() {
       crosshair: { mode: 0 },
       rightPriceScale: { borderColor: "#3f3f46" },
       timeScale: { borderColor: "#3f3f46", timeVisible: true },
+    });
+    chart.subscribeClick((param) => {
+      const time = Number(param.time);
+      if (Number.isFinite(time)) setSelectedCandleTime(time);
     });
     candleSeriesRef.current = chart.addCandlestickSeries({
       upColor: "#10b981",
@@ -301,6 +312,19 @@ export default function App() {
   }, [loadAll, settings]);
 
   useEffect(() => {
+    void (async () => {
+      setCredentialStatus({ state: "loading" });
+      try {
+        setCredentialStatus({ state: "ready", data: await fetchCredentialStatus(settings.apiBaseUrl) });
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        setCredentialStatus(status === 404 ? { state: "empty" } : { state: "error", message: errorMessage(error) });
+        if (status !== 404) appendLog("error", `凭据状态加载失败：${errorMessage(error)}`);
+      }
+    })();
+  }, [appendLog, settings.apiBaseUrl]);
+
+  useEffect(() => {
     void refreshCandles(settings, symbol, interval);
   }, [refreshCandles, settings, symbol, interval]);
 
@@ -320,6 +344,9 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [loadAll, settings, symbol, interval]);
 
+  const selectedCandle = candles.state === "ready" && selectedCandleTime !== null
+    ? candles.data.find((item) => Math.floor(new Date(item.open_time).getTime() / 1000) === selectedCandleTime) ?? null
+    : null;
   const latest = candles.state === "ready" ? candles.data.at(-1) : undefined;
   const previous = candles.state === "ready" ? candles.data.at(-2) : undefined;
   const changePercent = useMemo(() => {
@@ -478,7 +505,46 @@ export default function App() {
               </div>
             </div>
             {candles.state === "ready" ? (
-              <div ref={chartContainerRef} className="min-h-0 flex-1" />
+              <div className="relative min-h-0 flex-1">
+                <div ref={chartContainerRef} className="h-full w-full" />
+                {selectedCandle && (() => {
+                  const open = Number(selectedCandle.open);
+                  const close = Number(selectedCandle.close);
+                  const high = Number(selectedCandle.high);
+                  const low = Number(selectedCandle.low);
+                  const volume = Number(selectedCandle.volume);
+                  const change = close - open;
+                  const changePercent = open !== 0 ? (change / open) * 100 : 0;
+                  const amplitude = low !== 0 ? ((high - low) / low) * 100 : 0;
+                  const averagePrice = volume !== 0 ? Number(selectedCandle.quote_volume) / volume : 0;
+                  const buyRatio = volume !== 0 ? (Number(selectedCandle.taker_buy_volume) / volume) * 100 : 0;
+                  return (
+                  <div className="absolute left-3 top-3 z-10 w-72 rounded-lg border border-zinc-700 bg-black/85 p-3 text-xs shadow-xl">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold">{selectedCandle.symbol} · {selectedCandle.interval} · {selectedCandle.exchange}</span>
+                      <button type="button" className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-400" onClick={() => setSelectedCandleTime(null)}>关闭</button>
+                    </div>
+                    <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-zinc-400">
+                      <dt>时间</dt><dd>{formatDate(selectedCandle.open_time)}</dd>
+                      <dt>开</dt><dd>{number(selectedCandle.open)}</dd>
+                      <dt>高</dt><dd>{number(selectedCandle.high)}</dd>
+                      <dt>低</dt><dd>{number(selectedCandle.low)}</dd>
+                      <dt>收</dt><dd>{number(selectedCandle.close)}</dd>
+                      <dt>涨跌幅</dt><dd className={change >= 0 ? "text-emerald-400" : "text-rose-400"}>{changePercent.toFixed(2)}%</dd>
+                      <dt>振幅</dt><dd>{amplitude.toFixed(2)}%</dd>
+                      <dt>成交量</dt><dd>{number(selectedCandle.volume)}</dd>
+                      <dt>成交额</dt><dd>{number(selectedCandle.quote_volume)}</dd>
+                      <dt>均价</dt><dd>{Number.isFinite(averagePrice) ? averagePrice.toLocaleString("zh-CN", { maximumFractionDigits: 8 }) : "—"}</dd>
+                      <dt>成交笔数</dt><dd>{selectedCandle.trades}</dd>
+                      <dt>主动买量</dt><dd>{number(selectedCandle.taker_buy_volume)}</dd>
+                      <dt>主动买额</dt><dd>{number(selectedCandle.taker_buy_quote_volume)}</dd>
+                      <dt>主动买占比</dt><dd>{buyRatio.toFixed(2)}%</dd>
+                      <dt>状态</dt><dd>{selectedCandle.closed ? "已收盘" : "未收盘"}</dd>
+                    </dl>
+                  </div>
+                  );
+                })()}
+              </div>
             ) : candles.state === "error" ? (
               <div className="flex flex-1 items-center justify-center text-sm text-rose-300">{candles.message}</div>
             ) : (
@@ -744,6 +810,33 @@ export default function App() {
                 <span className="mb-1 block">频率限制（次 / 分钟）</span>
                 <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.rateLimitPerMinute} onChange={(event) => setDraftSettings({ ...draftSettings, rateLimitPerMinute: Number(event.target.value) })} />
               </label>
+              <div className="col-span-2 mt-2 rounded border border-zinc-800 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-zinc-200">实盘凭据（加密传输）</span>
+                  {credentialStatus.state === "ready" && (
+                    <span className={credentialStatus.data.configured ? "text-emerald-400" : "text-zinc-400"}>
+                      {credentialStatus.data.configured ? "已配置" : "未配置"}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" placeholder="API Key" value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
+                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" placeholder="API Secret" type="password" value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} />
+                </div>
+                <button type="button" className="mt-2 h-8 rounded bg-zinc-800 px-3" disabled={!apiKey || !apiSecret} onClick={() => {
+                  void (async () => {
+                    try {
+                      const status = await saveEncryptedCredentials(settings.apiBaseUrl, apiKey, apiSecret);
+                      setCredentialStatus({ state: "ready", data: status });
+                      setApiKey("");
+                      setApiSecret("");
+                      appendLog("info", "实盘凭据已加密保存");
+                    } catch (error) {
+                      appendLog("error", `凭据保存失败：${errorMessage(error)}`);
+                    }
+                  })();
+                }}>加密保存</button>
+              </div>
             </div>
             <div className="mt-4 flex justify-end gap-2">
               <button type="button" className="h-8 rounded bg-zinc-800 px-3 text-xs" onClick={() => {

@@ -3,12 +3,17 @@ export type Health = { status: string; environment: string };
 export type Candle = {
   exchange: string;
   symbol: string;
+  interval: string;
   open_time: string;
   open: string;
   high: string;
   low: string;
   close: string;
   volume: string;
+  quote_volume: string;
+  trades: number;
+  taker_buy_volume: string;
+  taker_buy_quote_volume: string;
   closed: boolean;
 };
 
@@ -250,4 +255,61 @@ export async function fetchOrderFills(baseUrl: string, exchange: string, orderId
     {},
     1,
   );
+}
+
+export type CredentialStatus = {
+  configured: boolean;
+  key_id: string | null;
+  updated_at: string | null;
+};
+
+export async function fetchCredentialStatus(baseUrl: string) {
+  return requestJson<CredentialStatus>(`${healthPath(baseUrl)}/api/v1/credentials/status`, {}, 1);
+}
+
+export async function fetchCredentialPublicKey(baseUrl: string) {
+  return requestJson<{ key_id: string; public_key: string }>(
+    `${healthPath(baseUrl)}/api/v1/credentials/public-key`,
+    {},
+    1,
+  );
+}
+
+function pemToDer(pem: string): ArrayBuffer {
+  const body = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  const binary = atob(body);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return buffer;
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  bytes.forEach((byte) => { binary += String.fromCharCode(byte); });
+  return btoa(binary);
+}
+
+export async function saveEncryptedCredentials(
+  baseUrl: string,
+  apiKey: string,
+  apiSecret: string,
+) {
+  const { public_key } = await fetchCredentialPublicKey(baseUrl);
+  const key = await crypto.subtle.importKey(
+    "spki",
+    pemToDer(public_key),
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    false,
+    ["encrypt"],
+  );
+  const plaintext = new TextEncoder().encode(JSON.stringify({ api_key: apiKey, api_secret: apiSecret }));
+  const ciphertext = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, key, plaintext);
+  return requestJson<CredentialStatus>(`${healthPath(baseUrl)}/api/v1/credentials`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ciphertext: toBase64(new Uint8Array(ciphertext)) }),
+  });
 }
