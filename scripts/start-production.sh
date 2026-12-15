@@ -20,9 +20,9 @@ uv sync --extra dev
 mkdir -p logs pids
 FRONTEND_LOG="$PWD/logs/frontend-5173.log"
 
-uv run uvicorn app.main:app --host 0.0.0.0 --port 41000 --strict-port > logs/api-41000.log 2>&1 &
+uv run uvicorn app.main:app --host 0.0.0.0 --port 41000 > logs/api-41000.log 2>&1 &
 API_PID=$!
-uv run uvicorn app.main:app --host 0.0.0.0 --port 41010 --strict-port > logs/paper-api-41010.log 2>&1 &
+uv run uvicorn app.main:app --host 0.0.0.0 --port 41010 > logs/paper-api-41010.log 2>&1 &
 PAPER_PID=$!
 (cd dashboard && npm run preview -- --host 0.0.0.0 --port 5173 --strictPort) > "$FRONTEND_LOG" 2>&1 &
 FRONTEND_PID=$!
