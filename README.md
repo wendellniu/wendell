@@ -61,12 +61,24 @@ npm run build
 
 ## Market data
 
+<<<<<<< HEAD
 - `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches Binance spot candles through the adapter.
 - `GET /api/v1/orders/binance` returns the current Binance order list consumed by the terminal.
 - The terminal uses `limit=180`, renders candlesticks and volume with `lightweight-charts`, and supports period switching, crosshair, zoom, and fit-to-content.
 - Add `persist=true` to upsert the returned candles into PostgreSQL.
-- `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles.
+- `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles (shared by strategy and backtest).
+- `GET /api/v1/market/ticker`, `/orderbook`, `/trades` refresh and cache real-time snapshots; `GET /api/v1/market/snapshot?kind=ticker` reads the latest snapshot.
+- `GET /api/v1/market/adapters` lists available adapters.
+=======
+- `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches candles through the configured adapter.
+- Add `persist=true` to upsert the returned candles into the candle store.
+- `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles (shared by strategy and backtest).
+- `GET /api/v1/market/ticker`, `/orderbook`, `/trades` refresh and cache real-time snapshots; `GET /api/v1/market/snapshot?kind=ticker` reads the latest snapshot.
+- `GET /api/v1/market/adapters` lists available adapters.
+>>>>>>> agent/workbuddy/110ddd9901fd
 - Interval values follow Binance formats such as `1m`, `1h`, and `1d`.
+
+By default `MARKET_ADAPTER=mock` produces deterministic synthetic data and both stores are in-memory, so the full pull → write → query flow runs with **no exchange credentials, PostgreSQL or Redis**. Set `MARKET_ADAPTER=binance` / `okx` and `DATABASE_URL` / `REDIS_URL` to use live exchange adapters and persistent storage. All exchange interaction is confined to `app/market/adapter.py`; rate limiting, retries, WS reconnection and error translation are built in. Run the test suite with `uv run pytest`.
 
 ## Extension conventions
 
