@@ -162,6 +162,13 @@ function AccountBar({
   const livePnl = live.state === "ready" ? Number(live.data.unrealized_pnl) : 0;
   const liveReturnTone = live.state === "ready" && liveReturn > 0 ? "positive" : live.state === "ready" && liveReturn < 0 ? "negative" : "default";
   const paperReturnTone = paper.state === "ready" && paperReturn > 0 ? "positive" : paper.state === "ready" && paperReturn < 0 ? "negative" : "default";
+  const liveHint = live.state === "ready"
+    ? "USDT · 实时刷新"
+    : live.state === "error" && live.message.includes("credentials")
+      ? "未配置凭据"
+      : live.state === "error"
+        ? live.message
+        : "等待凭据";
 
   return (
     <div className="shrink-0 border-b border-zinc-800 bg-zinc-950/95 px-3 py-2">
@@ -172,7 +179,7 @@ function AccountBar({
               <span className="h-2 w-2 rounded-full bg-amber-400" />
               <span className="text-sm font-semibold text-zinc-100">实盘账户</span>
             </div>
-            <span className="text-[11px] text-zinc-500">{live.state === "ready" ? "USDT · 实时刷新" : live.state === "error" ? live.message : "等待凭据"}</span>
+            <span className="text-[11px] text-zinc-500">{liveHint}</span>
           </div>
           <div className="grid grid-cols-5 gap-2">
             <AccountMetric label="余额" value={live.state === "ready" ? formatAmount(live.data.wallet_balance) : "—"} hint="Wallet Balance" />
