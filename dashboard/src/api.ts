@@ -274,6 +274,7 @@ export async function fetchOrderFills(baseUrl: string, exchange: string, orderId
 
 export type CredentialStatus = {
   configured: boolean;
+  persisted?: boolean;
   key_id: string | null;
   updated_at: string | null;
 };
@@ -301,6 +302,7 @@ export type LLMConfigStatus = {
   api_base_url: string | null;
   enabled: boolean;
   key_id: string | null;
+  persisted?: boolean;
   updated_at: string | null;
 };
 
@@ -357,6 +359,11 @@ export async function saveEncryptedCredentials(
   apiKey: string,
   apiSecret: string,
 ) {
+  const effectiveApiKey = apiKey.trim();
+  const effectiveApiSecret = apiSecret.trim();
+  if (effectiveApiKey.length < 32 || effectiveApiSecret.length < 32) {
+    throw new Error("Binance API Key 和 Secret 都必须是完整凭据（至少 32 字符）");
+  }
   const { public_key } = await fetchCredentialPublicKey(baseUrl);
   const key = await crypto.subtle.importKey(
     "spki",
@@ -365,7 +372,9 @@ export async function saveEncryptedCredentials(
     false,
     ["encrypt"],
   );
-  const plaintext = new TextEncoder().encode(JSON.stringify({ api_key: apiKey, api_secret: apiSecret }));
+  const plaintext = new TextEncoder().encode(
+    JSON.stringify({ api_key: effectiveApiKey, api_secret: effectiveApiSecret }),
+  );
   const ciphertext = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, key, plaintext);
   return requestJson<CredentialStatus>(`${healthPath(baseUrl)}/api/v1/credentials`, {
     method: "POST",

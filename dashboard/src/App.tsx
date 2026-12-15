@@ -166,6 +166,8 @@ function AccountBar({
     ? "USDT · 实时刷新"
     : live.state === "error" && live.message.includes("credentials")
       ? "未配置凭据"
+      : live.state === "error" && /Invalid API-key|API-key, IP|permissions/i.test(live.message)
+        ? "Binance 拒绝访问：请开启合约权限并放行当前出口 IP"
       : live.state === "error"
         ? live.message
         : "等待凭据";
@@ -457,11 +459,15 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let cooldownUntilMs = 0;
     const loadLiveAccount = async () => {
+      if (Date.now() < cooldownUntilMs) return;
       try {
         const data = await fetchLiveAccountSummary(settings.apiBaseUrl);
+        cooldownUntilMs = 0;
         if (!cancelled) setLiveAccount({ state: "ready", data });
       } catch (error) {
+        cooldownUntilMs = Date.now() + 30_000;
         if (!cancelled) setLiveAccount({ state: "error", message: errorMessage(error) });
       }
     };
@@ -1054,24 +1060,34 @@ export default function App() {
                   <span className="font-medium text-zinc-200">实盘凭据（加密传输）</span>
                   {credentialStatus.state === "ready" && (
                     <span className={credentialStatus.data.configured ? "text-emerald-400" : "text-zinc-400"}>
-                      {credentialStatus.data.configured ? "已配置" : "未配置"}
+                      {credentialStatus.data.configured
+                        ? credentialStatus.data.persisted
+                          ? "已配置 · 已落盘"
+                          : "已配置"
+                        : "未配置"}
                     </span>
                   )}
                 </div>
                 <div className="mt-2 grid grid-cols-2 gap-2">
-                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" placeholder="API Key" value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
-                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" placeholder="API Secret" type="password" value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} />
+                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" name="binance-api-key" placeholder="API Key" autoComplete="off" spellCheck={false} value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
+                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" name="binance-api-secret" placeholder="API Secret" type="password" autoComplete="new-password" spellCheck={false} value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} />
                 </div>
-                <button type="button" className="mt-2 h-8 rounded bg-zinc-800 px-3" disabled={!apiKey || !apiSecret} onClick={() => {
+                {apiKey.length > 0 || apiSecret.length > 0 ? (
+                  <p className="mt-1 text-[11px] text-zinc-500">
+                    输入长度：Key {apiKey.trim().length} / Secret {apiSecret.trim().length}（最低 32）
+                  </p>
+                ) : null}
+                <button type="button" className="mt-2 h-8 rounded bg-zinc-800 px-3" disabled={apiKey.trim().length < 32 || apiSecret.trim().length < 32} onClick={() => {
                   void (async () => {
                     try {
                       const status = await saveEncryptedCredentials(settings.apiBaseUrl, apiKey, apiSecret);
                       setCredentialStatus({ state: "ready", data: status });
                       setApiKey("");
                       setApiSecret("");
-                      appendLog("info", "实盘凭据已加密保存");
+                      appendLog("info", status.persisted ? "实盘凭据已加密落盘" : "实盘凭据已加密保存");
                     } catch (error) {
                       appendLog("error", `凭据保存失败：${errorMessage(error)}`);
+                      setCredentialStatus({ state: "error", message: errorMessage(error) });
                     }
                   })();
                 }}>加密保存</button>
@@ -1081,7 +1097,9 @@ export default function App() {
                   <span className="font-medium text-zinc-200">LLM Provider（密钥加密传输）</span>
                   {llmStatus.state === "ready" && (
                     <span className={llmStatus.data.configured ? "text-emerald-400" : "text-zinc-400"}>
-                      {llmStatus.data.configured ? (llmStatus.data.enabled ? "已启用" : "已配置") : "未配置"}
+                      {llmStatus.data.configured
+                        ? `${llmStatus.data.enabled ? "已启用" : "已配置"}${llmStatus.data.persisted ? " · 已落盘" : ""}`
+                        : "未配置"}
                     </span>
                   )}
                 </div>
