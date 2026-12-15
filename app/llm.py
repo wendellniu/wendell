@@ -71,4 +71,4 @@ class DecisionJournal:
         self._items.appendleft({**item, "created_at": time.time()})
 
     def list(self, limit: int = 50) -> list[dict[str, Any]]:
-        return self._items[:limit]
+        return list(self._items)[:limit]
