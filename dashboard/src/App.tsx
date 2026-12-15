@@ -226,7 +226,7 @@ export default function App() {
       loadList(setStrategies, () => fetchStrategies(baseUrl), "策略"),
       loadList(setSignals, () => fetchSignals(baseUrl), "信号"),
       loadList(setRisks, () => fetchRiskEvents(baseUrl), "风控"),
-      loadList(setOrders, () => fetchOrders(baseUrl, selectedSymbol), "订单"),
+      loadList(setOrders, () => fetchOrders(baseUrl), "订单"),
     ]);
   }, [appendLog]);
 

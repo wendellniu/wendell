@@ -120,8 +120,8 @@ export async function fetchRiskEvents(baseUrl: string) {
   return requestJson<RiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
 }
 
-export async function fetchOrders(baseUrl: string, symbol: string) {
-  return requestJson<OrderState[]>(`${baseUrl}/orders?symbol=${encodeURIComponent(symbol)}&limit=50`, {}, 1);
+export async function fetchOrders(baseUrl: string) {
+  return requestJson<OrderState[]>(`${baseUrl}/orders/binance`, {}, 1);
 }
 
 export async function submitOrder(baseUrl: string, body: Record<string, unknown>) {

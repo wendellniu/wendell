@@ -49,6 +49,8 @@ The API Base URL can also be changed in the header and is persisted in `localSto
 
 During development, browser requests use the Vite proxy, so cross-origin CORS errors are avoided for local integration. For a separately deployed frontend, the backend must still expose CORS middleware for that origin.
 
+For the Multica local integration environment, start the dashboard with `VITE_BACKEND_ORIGIN=http://localhost:41000`.
+
 > CORS: when calling the dashboard from another origin, configure FastAPI CORS middleware before production integration.
 
 Run the production build check:
@@ -60,6 +62,7 @@ npm run build
 ## Market data
 
 - `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches Binance spot candles through the adapter.
+- `GET /api/v1/orders/binance` returns the current Binance order list consumed by the terminal.
 - The terminal uses `limit=180`, renders candlesticks and volume with `lightweight-charts`, and supports period switching, crosshair, zoom, and fit-to-content.
 - Add `persist=true` to upsert the returned candles into PostgreSQL.
 - `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles.
