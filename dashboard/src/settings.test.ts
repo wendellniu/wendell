@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, mapRuntimeConfig, validateSettings } from "./settings";
+import { DEFAULT_SETTINGS, mapRuntimeConfig, parseIntervalList, validateSettings } from "./settings";
+
+describe("parseIntervalList", () => {
+  it("preserves Binance interval casing", () => {
+    expect(parseIntervalList("1m, 5M, 15m, 1H, 4h, 1D")).toEqual(["1m", "5m", "15m", "1h", "4h", "1d"]);
+  });
+});
 
 describe("config defaults", () => {
   it("uses safe trading defaults", () => {
