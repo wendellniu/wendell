@@ -25,6 +25,10 @@ class HealthResponse(BaseModel):
     environment: str
 
 
+def validation_detail(error: ValidationError) -> list[dict[str, Any]]:
+    return error.errors(include_url=False, include_input=False, include_context=False)
+
+
 class ScanResponse(BaseModel):
     scanned_symbols: int
     candidates: list[dict[str, Any]]
@@ -275,7 +279,7 @@ async def update_config(body: RuntimeConfigRequest, current: AppState = Depends(
     try:
         audit_entry = current.config_store.save(settings, values)
     except ValidationError as error:
-        raise HTTPException(status_code=422, detail=error.errors(include_url=False)) from error
+        raise HTTPException(status_code=422, detail=validation_detail(error)) from error
 
     try:
         if body.encrypted_binance_credentials:
@@ -353,7 +357,7 @@ async def save_llm_config(body: LLMConfigRequest, current: AppState = Depends(ge
             current.config_store._write_atomic()
         current.sync_runtime_config()
     except ValidationError as error:
-        raise HTTPException(status_code=422, detail=error.errors(include_url=False)) from error
+        raise HTTPException(status_code=422, detail=validation_detail(error)) from error
     except Exception as error:
         if isinstance(error, HTTPException):
             raise

@@ -61,6 +61,26 @@ def test_config_read_update_persist_and_secret_encryption(tmp_path):
     assert restarted.document["config"]["max_auto_notional_usd"] == 25
 
 
+def test_invalid_config_returns_serializable_validation_errors(tmp_path):
+    from app.api import get_state
+
+    current = get_state()
+    current.config_store = RuntimeConfigStore(tmp_path / "invalid-config.json")
+    current.sync_runtime_config()
+    with TestClient(app) as client:
+        response = client.post("/api/v1/config", json={
+            "values": {
+                "execution_mode": "live",
+                "live_trading_enabled": False,
+            }
+        })
+        assert response.status_code == 422
+        errors = response.json()["detail"]
+        assert errors[0]["msg"] == "Value error, live execution requires live_trading_enabled"
+        assert "input" not in errors[0]
+        assert "ctx" not in errors[0]
+
+
 def test_secret_roundtrip_is_not_plaintext(tmp_path, monkeypatch):
     from app import secrets
 
