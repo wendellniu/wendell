@@ -137,9 +137,10 @@ export async function fetchCandles(
   baseUrl: string,
   symbol: string,
   interval: string,
+  limit = 180,
 ) {
   return requestJson<Candle[]>(
-    `${baseUrl}/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=180`,
+    `${baseUrl}/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`,
     {},
     1,
   );

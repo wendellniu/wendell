@@ -29,6 +29,14 @@ import {
   type Signal,
   type StrategyState,
 } from "./api";
+import {
+  DEFAULT_SETTINGS,
+  loadSettings,
+  normalizeBaseUrl,
+  parseList,
+  saveSettings,
+  type DashboardSettings,
+} from "./settings";
 
 type LoadState<T> =
   | { state: "loading" }
@@ -41,18 +49,6 @@ type OrderType = "limit" | "market";
 type BottomTab = "orders" | "fills" | "signals" | "risks" | "paper_positions" | "paper_risks" | "logs";
 type LogEntry = { time: string; level: "info" | "error"; message: string };
 type PendingOrder = { side: Side; type: OrderType; quantity: string; price: string };
-
-const API_BASE_URL_KEY = "quant-dashboard-api-base-url";
-const DEFAULT_API_BASE_URL = "/api/v1";
-const SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
-const INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"];
-const PAPER_BALANCE = 10000;
-const PAPER_API_BASE_URL = "/paper/api/v1";
-
-function resolveInitialBaseUrl() {
-  const saved = localStorage.getItem(API_BASE_URL_KEY);
-  return !saved || saved === "http://127.0.0.1:8000" ? DEFAULT_API_BASE_URL : saved;
-}
 
 function formatDate(value: string) {
   return new Date(value).toLocaleString("zh-CN", { hour12: false });
@@ -101,8 +97,11 @@ function DataTable({ headings, children }: { headings: string[]; children: React
 }
 
 export default function App() {
-  const [apiBaseUrl, setApiBaseUrl] = useState(resolveInitialBaseUrl);
-  const [savedBaseUrl, setSavedBaseUrl] = useState(apiBaseUrl.trim().replace(/\/$/, ""));
+  const [settings, setSettings] = useState<DashboardSettings>(loadSettings);
+  const [showSettings, setShowSettings] = useState(false);
+  const [draftSettings, setDraftSettings] = useState<DashboardSettings>(settings);
+  const [symbolsText, setSymbolsText] = useState(settings.symbols.join(", "));
+  const [intervalsText, setIntervalsText] = useState(settings.intervals.join(", "));
   const [health, setHealth] = useState<LoadState<Health>>({ state: "loading" });
   const [candles, setCandles] = useState<LoadState<Candle[]>>({ state: "loading" });
   const [strategies, setStrategies] = useState<LoadState<StrategyState[]>>({ state: "empty" });
@@ -112,12 +111,12 @@ export default function App() {
   const [paperAccount, setPaperAccount] = useState<LoadState<PaperAccountSummary>>({ state: "loading" });
   const [paperPositions, setPaperPositions] = useState<LoadState<PaperPosition[]>>({ state: "empty" });
   const [paperRisks, setPaperRisks] = useState<LoadState<PaperRiskEvent[]>>({ state: "empty" });
-  const [symbol, setSymbol] = useState("BTCUSDT");
-  const [interval, setInterval] = useState("1m");
+  const [symbol, setSymbol] = useState(settings.defaultSymbol);
+  const [interval, setInterval] = useState(settings.defaultInterval);
   const [favorites, setFavorites] = useState<string[]>(["BTCUSDT", "ETHUSDT"]);
   const [side, setSide] = useState<Side>("buy");
   const [orderType, setOrderType] = useState<OrderType>("limit");
-  const [quantity, setQuantity] = useState("0.001");
+  const [quantity, setQuantity] = useState(settings.defaultQuantity);
   const [price, setPrice] = useState("");
   const [pendingOrder, setPendingOrder] = useState<PendingOrder | null>(null);
   const [order, setOrder] = useState<LoadState<OrderState>>({ state: "empty" });
@@ -137,8 +136,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(API_BASE_URL_KEY, savedBaseUrl);
-  }, [savedBaseUrl]);
+    saveSettings(settings);
+  }, [settings]);
 
   useEffect(() => {
     if (!candlesReady || !chartContainerRef.current || chartRef.current) return;
@@ -199,7 +198,8 @@ export default function App() {
     chartRef.current?.timeScale().fitContent();
   }, [candles]);
 
-  const loadAll = useCallback(async (baseUrl: string, selectedSymbol: string, selectedInterval: string) => {
+  const loadAll = useCallback(async (currentSettings: DashboardSettings, selectedSymbol: string, selectedInterval: string) => {
+    const baseUrl = currentSettings.apiBaseUrl;
     setHealth({ state: "loading" });
     setCandles({ state: "loading" });
     setStrategies({ state: "empty" });
@@ -216,7 +216,7 @@ export default function App() {
       appendLog("error", `健康检查失败：${errorMessage(error)}`);
     }
     try {
-      const data = await fetchCandles(baseUrl, selectedSymbol, selectedInterval);
+      const data = await fetchCandles(baseUrl, selectedSymbol, selectedInterval, currentSettings.candleLimit);
       setCandles(data.length ? { state: "ready", data } : { state: "empty", message: "后端未返回 K 线数据" });
     } catch (error) {
       setCandles({ state: "error", message: errorMessage(error) });
@@ -241,11 +241,11 @@ export default function App() {
       loadList(setSignals, () => fetchSignals(baseUrl), "信号"),
       loadList(setRisks, () => fetchRiskEvents(baseUrl), "风控"),
       loadList(setOrders, () => fetchOrders(baseUrl), "订单"),
-      loadList(setPaperPositions, () => fetchPaperPositions(PAPER_API_BASE_URL), "Paper 持仓"),
-      loadList(setPaperRisks, () => fetchPaperRiskEvents(PAPER_API_BASE_URL), "Paper 风控"),
+      loadList(setPaperPositions, () => fetchPaperPositions(currentSettings.paperApiBaseUrl), "Paper 持仓"),
+      loadList(setPaperRisks, () => fetchPaperRiskEvents(currentSettings.paperApiBaseUrl), "Paper 风控"),
     ]);
     try {
-      setPaperAccount({ state: "ready", data: await fetchPaperAccountSummary(PAPER_API_BASE_URL) });
+      setPaperAccount({ state: "ready", data: await fetchPaperAccountSummary(currentSettings.paperApiBaseUrl) });
     } catch (error) {
       setPaperAccount({ state: "error", message: errorMessage(error) });
       appendLog("error", `Paper 账户加载失败：${errorMessage(error)}`);
@@ -253,8 +253,16 @@ export default function App() {
   }, [appendLog]);
 
   useEffect(() => {
-    void loadAll(savedBaseUrl, symbol, interval);
-  }, [loadAll, savedBaseUrl, symbol, interval]);
+    void loadAll(settings, symbol, interval);
+  }, [loadAll, settings, symbol, interval]);
+
+  useEffect(() => {
+    if (settings.refreshIntervalMs <= 0) return;
+    const timer = window.setInterval(() => {
+      void loadAll(settings, symbol, interval);
+    }, settings.refreshIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [loadAll, settings, symbol, interval]);
 
   const latest = candles.state === "ready" ? candles.data.at(-1) : undefined;
   const previous = candles.state === "ready" ? candles.data.at(-2) : undefined;
@@ -272,8 +280,8 @@ export default function App() {
   const executeOrder = useCallback(async (request: PendingOrder) => {
     setOrder({ state: "loading" });
     try {
-      const data = await submitOrder(savedBaseUrl, {
-        exchange: "binance",
+      const data = await submitOrder(settings.apiBaseUrl, {
+        exchange: settings.exchange,
         symbol,
         side: request.side,
         order_type: request.type,
@@ -288,21 +296,21 @@ export default function App() {
     } finally {
       setPendingOrder(null);
     }
-  }, [appendLog, savedBaseUrl, symbol]);
+  }, [appendLog, settings.exchange, settings.apiBaseUrl, symbol]);
 
   const runOrderControl = useCallback(async (action: OrderAction) => {
     setOrder({ state: "loading" });
     try {
-      const data = action === "cancel" ? await cancelOrder(savedBaseUrl, orderId) : await queryOrder(savedBaseUrl, orderId);
+      const data = action === "cancel" ? await cancelOrder(settings.apiBaseUrl, orderId) : await queryOrder(settings.apiBaseUrl, orderId);
       setOrder({ state: "ready", data });
       appendLog("info", `订单${action === "cancel" ? "撤回" : "查询"}成功：${orderId}`);
     } catch (error) {
       setOrder({ state: "error", message: errorMessage(error) });
       appendLog("error", `订单${action === "cancel" ? "撤回" : "查询"}失败：${errorMessage(error)}`);
     }
-  }, [appendLog, orderId, savedBaseUrl]);
+  }, [appendLog, orderId, settings.apiBaseUrl]);
 
-  const marketRows = SYMBOLS.map((item) => {
+  const marketRows = settings.symbols.map((item) => {
     const rows = item === symbol && candles.state === "ready" ? candles.data : [];
     const row = rows.at(-1);
     return { symbol: item, price: row ? Number(row.close) : null, favorite: favorites.includes(item) };
@@ -330,17 +338,13 @@ export default function App() {
           <button type="button" onClick={() => setShowAlerts((current) => !current)} className={`rounded-md px-2 py-1 text-xs ${alertCount ? "bg-amber-500/15 text-amber-300" : "bg-zinc-800 text-zinc-300"}`}>
             告警 {alertCount}
           </button>
-          <form className="flex items-center gap-2" onSubmit={(event) => {
-            event.preventDefault();
-            const next = apiBaseUrl.trim().replace(/\/$/, "");
-            setApiBaseUrl(next);
-            setSavedBaseUrl(next);
-            appendLog("info", `切换后端：${next}`);
-          }}>
-            <input aria-label="API Base URL" className="h-8 w-64 rounded-md border border-zinc-700 bg-zinc-950 px-2 text-xs" value={apiBaseUrl} onChange={(event) => setApiBaseUrl(event.target.value)} />
-            <button type="submit" className="h-8 rounded-md bg-sky-600 px-3 text-xs font-medium text-white">连接</button>
-            <button type="button" onClick={() => void loadAll(savedBaseUrl, symbol, interval)} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">刷新</button>
-          </form>
+          <button type="button" onClick={() => {
+            setDraftSettings(settings);
+            setSymbolsText(settings.symbols.join(", "));
+            setIntervalsText(settings.intervals.join(", "));
+            setShowSettings(true);
+          }} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">设置</button>
+          <button type="button" onClick={() => void loadAll(settings, symbol, interval)} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">刷新</button>
         </div>
         {showAlerts && (
           <div className="absolute right-3 top-12 z-30 w-80 rounded-lg border border-zinc-700 bg-zinc-900 p-3 text-xs shadow-xl">
@@ -376,7 +380,7 @@ export default function App() {
                 <span className={changePercent >= 0 ? "text-emerald-400" : "text-rose-400"}>{changePercent >= 0 ? "+" : ""}{changePercent.toFixed(2)}%</span>
               </div>
               <div className="flex items-center gap-1">
-                {INTERVALS.map((item) => (
+                {settings.intervals.map((item) => (
                   <button key={item} type="button" onClick={() => setInterval(item)} className={`rounded px-2 py-1 text-xs ${interval === item ? "bg-sky-600 text-white" : "text-zinc-400 hover:bg-zinc-800"}`}>{item}</button>
                 ))}
               </div>
@@ -484,7 +488,7 @@ export default function App() {
               </label>
               <div className="col-span-2 grid grid-cols-4 gap-1">
                 {[0.1, 0.25, 0.5, 1].map((ratio) => (
-                  <button key={ratio} type="button" className="h-7 rounded bg-zinc-800 text-xs" onClick={() => setQuantity(((PAPER_BALANCE * ratio) / Math.max(unitPrice || Number(latest?.close || 1), Number.EPSILON)).toFixed(4))}>{ratio * 100}%</button>
+                  <button key={ratio} type="button" className="h-7 rounded bg-zinc-800 text-xs" onClick={() => setQuantity(((settings.paperBalance * ratio) / Math.max(unitPrice || Number(latest?.close || 1), Number.EPSILON)).toFixed(4))}>{ratio * 100}%</button>
                 ))}
               </div>
               <p className="col-span-2 text-xs text-zinc-400">预估金额：<span className="text-zinc-200">{estimate.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT</span></p>
@@ -517,6 +521,7 @@ export default function App() {
           <Card title="执行风控">
             <div className="space-y-1 p-3 text-xs text-zinc-400">
               <p>硬性止损 · 分批止盈 · 部分或全部平仓。</p>
+              <p>单笔上限 {settings.notionalCapUsd} USD · 最大 {settings.maxOpenPositions} 仓 · 限频 {settings.rateLimitPerMinute} 次/分钟。</p>
               <p>限频执行 · 专用 API Key · 降低封号 / 封 IP 风险。</p>
             </div>
           </Card>
@@ -538,6 +543,98 @@ export default function App() {
             <div className="mt-4 grid grid-cols-2 gap-2">
               <button type="button" className="h-8 rounded bg-zinc-800 text-sm" onClick={() => setPendingOrder(null)}>取消</button>
               <button type="button" className={`h-8 rounded text-sm text-white ${pendingOrder.side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} disabled={order.state === "loading"} onClick={() => void executeOrder(pendingOrder)}>{order.state === "loading" ? "提交中" : "确认下单"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showSettings && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true">
+          <div className="max-h-[90vh] w-[720px] overflow-auto rounded-lg border border-zinc-700 bg-zinc-900 p-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">前端配置</h2>
+              <button type="button" className="rounded bg-zinc-800 px-2 py-1 text-xs" onClick={() => setShowSettings(false)}>关闭</button>
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-3 text-xs">
+              <label className="col-span-2 text-zinc-400">
+                <span className="mb-1 block">主后端 API</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.apiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, apiBaseUrl: event.target.value })} />
+              </label>
+              <label className="col-span-2 text-zinc-400">
+                <span className="mb-1 block">Paper 后端 API</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.paperApiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, paperApiBaseUrl: event.target.value })} />
+              </label>
+              <label className="col-span-2 text-zinc-400">
+                <span className="mb-1 block">交易对列表（逗号分隔）</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={symbolsText} onChange={(event) => setSymbolsText(event.target.value)} />
+              </label>
+              <label className="col-span-2 text-zinc-400">
+                <span className="mb-1 block">K 线周期列表（逗号分隔）</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={intervalsText} onChange={(event) => setIntervalsText(event.target.value)} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">默认交易对</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultSymbol} onChange={(event) => setDraftSettings({ ...draftSettings, defaultSymbol: event.target.value })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">默认周期</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultInterval} onChange={(event) => setDraftSettings({ ...draftSettings, defaultInterval: event.target.value })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">默认数量</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultQuantity} onChange={(event) => setDraftSettings({ ...draftSettings, defaultQuantity: event.target.value })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">Paper 资金</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.paperBalance} onChange={(event) => setDraftSettings({ ...draftSettings, paperBalance: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">交易所</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.exchange} onChange={(event) => setDraftSettings({ ...draftSettings, exchange: event.target.value })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">K 线数量</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.candleLimit} onChange={(event) => setDraftSettings({ ...draftSettings, candleLimit: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">刷新间隔（ms，0 关闭）</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.refreshIntervalMs} onChange={(event) => setDraftSettings({ ...draftSettings, refreshIntervalMs: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">单笔名义上限（USD）</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.notionalCapUsd} onChange={(event) => setDraftSettings({ ...draftSettings, notionalCapUsd: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">最大同时仓位</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.maxOpenPositions} onChange={(event) => setDraftSettings({ ...draftSettings, maxOpenPositions: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">频率限制（次 / 分钟）</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.rateLimitPerMinute} onChange={(event) => setDraftSettings({ ...draftSettings, rateLimitPerMinute: Number(event.target.value) })} />
+              </label>
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" className="h-8 rounded bg-zinc-800 px-3 text-xs" onClick={() => {
+                setDraftSettings(DEFAULT_SETTINGS);
+                setSymbolsText(DEFAULT_SETTINGS.symbols.join(", "));
+                setIntervalsText(DEFAULT_SETTINGS.intervals.join(", "));
+              }}>恢复默认</button>
+              <button type="button" className="h-8 rounded bg-sky-600 px-3 text-xs font-medium text-white" onClick={() => {
+                const symbols = parseList(symbolsText);
+                const intervals = parseList(intervalsText);
+                const next = {
+                  ...draftSettings,
+                  symbols: symbols.length ? symbols : DEFAULT_SETTINGS.symbols,
+                  intervals: intervals.length ? intervals : DEFAULT_SETTINGS.intervals,
+                  apiBaseUrl: normalizeBaseUrl(draftSettings.apiBaseUrl) || DEFAULT_SETTINGS.apiBaseUrl,
+                  paperApiBaseUrl: normalizeBaseUrl(draftSettings.paperApiBaseUrl) || DEFAULT_SETTINGS.paperApiBaseUrl,
+                };
+                setSettings(next);
+                setSymbolsText(next.symbols.join(", "));
+                setIntervalsText(next.intervals.join(", "));
+                setShowSettings(false);
+                appendLog("info", `配置已保存：主后端 ${next.apiBaseUrl} · Paper ${next.paperApiBaseUrl}`);
+              }}>保存并连接</button>
             </div>
           </div>
         </div>
