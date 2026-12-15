@@ -41,7 +41,7 @@ class RuntimeConfigStore:
             return
         validated = Settings(**values)
         for field_name in Settings.model_fields:
-            setattr(settings, field_name, getattr(validated, field_name))
+            object.__setattr__(settings, field_name, getattr(validated, field_name))
 
     def secret(self, name: str) -> str:
         encrypted = self.document.get("secrets", {}).get(name, "")
