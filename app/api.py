@@ -1,14 +1,17 @@
 import time
 import base64
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from pydantic import ValidationError
 
 from .analysis import MarketPrefilter
+from .config_store import RuntimeConfigStore
 from .llm import LLMClient, DecisionJournal
 from .market_data import BinanceFuturesClient, RateLimiter, MarketSnapshot
 from .paper import PaperEngine, PaperOrderRequest
@@ -43,10 +46,24 @@ def create_paper_engine() -> PaperEngine:
 
 class AppState:
     def __init__(self) -> None:
+        self.config_store = RuntimeConfigStore()
+        self.config_store.apply(settings)
+        settings.binance_api_key_status = "configured" if self.config_store.has_secret("binance_credentials") else "unconfigured"
+        settings.llm_api_key_status = "configured" if self.config_store.has_secret("llm_api_key") else "unconfigured"
         self.rate_limiter = RateLimiter(settings.rate_limit_per_minute)
         self.client = BinanceFuturesClient(settings.binance_base_url, self.rate_limiter)
         self.prefilter = MarketPrefilter(self.client)
-        self.llm = LLMClient(settings.llm_provider, settings.llm_model, settings.llm_api_base_url, settings.llm_api_key)
+        self.llm = LLMClient(
+            settings.llm_provider,
+            settings.llm_model,
+            settings.llm_api_base_url,
+            self.config_store.secret("llm_api_key"),
+            settings.llm_timeout_ms,
+            settings.llm_temperature,
+            settings.llm_max_tokens,
+            settings.llm_reasoning_max_tokens,
+            settings.llm_response_parse_strategy,
+        )
         self.decisions = DecisionJournal()
         self.paper = create_paper_engine()
         self.risk = AutoRiskController(settings, self.paper.state)
@@ -54,14 +71,14 @@ class AppState:
         self.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.public_key = self.private_key.public_key()
         self.last_scan: ScanResponse | None = None
-        self.llm_configured = bool(settings.llm_api_key)
+        self.llm_configured = bool(self.llm.api_key)
         self.llm_provider = settings.llm_provider
         self.llm_model = settings.llm_model
         self.llm_api_base_url = settings.llm_api_base_url
         self.llm_enabled = True
-        self.llm_api_key = settings.llm_api_key
+        self.llm_api_key = self.llm.api_key
         self.encrypted_credentials: bytes | None = None
-        self.credentials_configured = False
+        self.credentials_configured = bool(self.config_store.secret("binance_credentials"))
         self.background_task = None
 
     @property
@@ -70,6 +87,53 @@ class AppState:
             serialization.Encoding.PEM,
             serialization.PublicFormat.SubjectPublicKeyInfo,
         ).decode()
+
+    def decrypt_payload(self, ciphertext: str, required_fields: list[str] | None = None) -> dict[str, Any]:
+        decrypted = self.private_key.decrypt(
+            base64.b64decode(ciphertext),
+            padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+        )
+        payload = json.loads(decrypted.decode())
+        if required_fields and not all(payload.get(field_name) for field_name in required_fields):
+            raise ValueError("missing required secret fields")
+        return payload
+
+    def sync_runtime_config(self) -> None:
+        self.rate_limiter.configure(settings.rate_limit_per_minute)
+        self.client.configure(
+            settings.binance_base_url,
+            settings.rate_limit_per_minute,
+            settings.request_coalescing_enabled,
+            settings.backoff_strategy,
+            settings.base_backoff_ms,
+            settings.max_backoff_ms,
+        )
+        self.llm = LLMClient(
+            settings.llm_provider,
+            settings.llm_model,
+            settings.llm_api_base_url,
+            self.config_store.secret("llm_api_key"),
+            settings.llm_timeout_ms,
+            settings.llm_temperature,
+            settings.llm_max_tokens,
+            settings.llm_reasoning_max_tokens,
+            settings.llm_response_parse_strategy,
+        )
+        self.auto.llm = self.llm
+        self.paper.configure(
+            settings.paper_initial_balance,
+            settings.max_auto_notional_usd,
+            settings.max_auto_positions,
+            settings.max_auto_leverage,
+        )
+        self.auto.status.enabled = settings.auto_trading_enabled
+        self.llm_configured = bool(self.llm.api_key)
+        self.llm_provider = settings.llm_provider
+        self.llm_model = settings.llm_model
+        self.llm_api_base_url = settings.llm_api_base_url
+        self.llm_enabled = settings.llm_enabled
+        self.llm_api_key = self.llm.api_key
+        self.credentials_configured = bool(self.config_store.secret("binance_credentials"))
 
 
 state: AppState | None = None
@@ -186,6 +250,56 @@ async def auto_risk_audit(limit: int = 100, current: AppState = Depends(get_stat
     return current.risk.state.audit[:limit]
 
 
+@api_router.get("/config")
+async def read_config(current: AppState = Depends(get_state)) -> dict[str, Any]:
+    payload = settings.model_dump()
+    payload.update({
+        "persisted": True,
+        "binance_api_key_masked": "••••" if current.credentials_configured else None,
+        "llm_api_key_masked": "••••" if current.llm_configured else None,
+    })
+    return payload
+
+
+class RuntimeConfigRequest(BaseModel):
+    encrypted_binance_credentials: str | None = None
+    encrypted_llm_api_key: str | None = None
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+@api_router.post("/config")
+async def update_config(body: RuntimeConfigRequest, current: AppState = Depends(get_state)) -> dict[str, Any]:
+    values = dict(body.values)
+    values.pop("encrypted_binance_credentials", None)
+    values.pop("encrypted_llm_api_key", None)
+    try:
+        audit_entry = current.config_store.save(settings, values)
+    except ValidationError as error:
+        raise HTTPException(status_code=422, detail=error.errors(include_url=False)) from error
+
+    try:
+        if body.encrypted_binance_credentials:
+            payload = current.decrypt_payload(body.encrypted_binance_credentials, ["api_key", "api_secret"])
+            current.config_store.set_secret("binance_credentials", json.dumps(payload))
+            settings.binance_api_key_status = "configured"
+            settings.binance_credentials_updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        if body.encrypted_llm_api_key:
+            payload = current.decrypt_payload(body.encrypted_llm_api_key, ["api_key"])
+            current.config_store.set_secret("llm_api_key", payload["api_key"])
+            settings.llm_api_key_status = "configured"
+            settings.llm_credentials_updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        current.config_store._write_atomic()
+        current.sync_runtime_config()
+    except Exception as error:
+        raise HTTPException(status_code=400, detail="encrypted secret could not be stored") from error
+    return await read_config(current)
+
+
+@api_router.get("/config/audit")
+async def config_audit(limit: int = 100, current: AppState = Depends(get_state)) -> list[dict[str, Any]]:
+    return current.config_store.audit_log(min(max(limit, 1), 200))
+
+
 @api_router.get("/llm/public-key")
 async def llm_public_key(current: AppState = Depends(get_state)) -> dict[str, str]:
     return {"key_id": "runtime-ephemeral", "public_key": current.public_pem}
@@ -223,32 +337,37 @@ class LLMConfigRequest(BaseModel):
 
 @api_router.post("/llm/config")
 async def save_llm_config(body: LLMConfigRequest, current: AppState = Depends(get_state)) -> dict[str, Any]:
-    if body.encrypted_api_key:
-        try:
-            decrypted = current.private_key.decrypt(
-                base64.b64decode(body.encrypted_api_key),
-                padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
-            )
-            current.llm_api_key = json.loads(decrypted.decode())["api_key"]
-        except Exception as error:
-            raise HTTPException(status_code=400, detail="encrypted API key could not be decrypted") from error
-    current.llm_provider = body.provider
-    current.llm_model = body.model
-    current.llm_api_base_url = body.api_base_url
-    current.llm_enabled = body.enabled
-    current.llm_configured = bool(current.llm_api_key)
-    current.llm = LLMClient(current.llm_provider, current.llm_model, current.llm_api_base_url, current.llm_api_key)
-    current.auto.llm = current.llm
+    values = {
+        "llm_provider": body.provider,
+        "llm_model": body.model,
+        "llm_api_base_url": body.api_base_url,
+        "llm_enabled": body.enabled,
+    }
+    try:
+        current.config_store.save(settings, values)
+        if body.encrypted_api_key:
+            payload = current.decrypt_payload(body.encrypted_api_key, ["api_key"])
+            current.config_store.set_secret("llm_api_key", payload["api_key"])
+            settings.llm_api_key_status = "configured"
+            settings.llm_credentials_updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            current.config_store._write_atomic()
+        current.sync_runtime_config()
+    except ValidationError as error:
+        raise HTTPException(status_code=422, detail=error.errors(include_url=False)) from error
+    except Exception as error:
+        if isinstance(error, HTTPException):
+            raise
+        raise HTTPException(status_code=400, detail="encrypted API key could not be decrypted") from error
     return await llm_config(current)
 
 
 @api_router.delete("/llm/config")
 async def clear_llm_config(current: AppState = Depends(get_state)) -> dict[str, bool]:
-    current.llm_api_key = ""
-    current.llm_configured = False
-    current.llm_enabled = False
-    current.llm = LLMClient(current.llm_provider, current.llm_model, current.llm_api_base_url, "")
-    current.auto.llm = current.llm
+    current.config_store.set_secret("llm_api_key", "")
+    current.config_store._write_atomic()
+    current.config_store.save(settings, {"llm_enabled": False})
+    settings.llm_api_key_status = "unconfigured"
+    current.sync_runtime_config()
     return {"cleared": True}
 
 
@@ -266,7 +385,7 @@ async def llm_chat(body: LLMChatRequest, current: AppState = Depends(get_state))
     try:
         prompt = "\n\n".join(f"{item['role']}: {item['content']}" for item in body.messages)
         started = time.perf_counter()
-        client = LLMClient(current.llm_provider, current.llm_model, current.llm_api_base_url, current.llm_api_key)
+        client = current.llm
         content = await client.complete(prompt, timeout=body.timeout_ms / 1000)
         return {
             "id": f"chat-{int(time.time())}",
@@ -304,9 +423,9 @@ class CredentialStatusResponse(BaseModel):
 async def credential_status(current: AppState = Depends(get_state)) -> CredentialStatusResponse:
     return CredentialStatusResponse(
         configured=current.credentials_configured,
-        persisted=False,
-        key_id="runtime-ephemeral" if current.credentials_configured else None,
-        updated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if current.credentials_configured else None,
+        persisted=current.credentials_configured,
+        key_id="encrypted-file" if current.credentials_configured else None,
+        updated_at=settings.binance_credentials_updated_at,
     )
 
 
@@ -322,15 +441,11 @@ class CredentialSubmission(BaseModel):
 @api_router.post("/credentials", response_model=CredentialStatusResponse)
 async def save_credentials(body: CredentialSubmission, current: AppState = Depends(get_state)) -> CredentialStatusResponse:
     try:
-        ciphertext = base64.b64decode(body.ciphertext)
-        decrypted = current.private_key.decrypt(
-            ciphertext,
-            padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
-        )
-        payload = json.loads(decrypted.decode())
-        if not payload.get("api_key") or not payload.get("api_secret"):
-            raise ValueError("api_key and api_secret are required")
-        current.encrypted_credentials = ciphertext
+        payload = current.decrypt_payload(body.ciphertext, ["api_key", "api_secret"])
+        current.config_store.set_secret("binance_credentials", json.dumps(payload))
+        current.config_store._write_atomic()
+        settings.binance_api_key_status = "configured"
+        settings.binance_credentials_updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         current.credentials_configured = True
     except Exception as error:
         raise HTTPException(status_code=400, detail="credentials could not be decrypted") from error

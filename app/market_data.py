@@ -17,8 +17,11 @@ class CircuitBreakerOpen(MarketDataError):
 
 class RateLimiter:
     def __init__(self, requests_per_minute: int) -> None:
-        self.requests_per_minute = requests_per_minute
         self._events: deque[float] = __import__("collections").deque()
+        self.requests_per_minute = requests_per_minute
+
+    def configure(self, requests_per_minute: int) -> None:
+        self.requests_per_minute = requests_per_minute
 
     async def acquire(self) -> None:
         now = time.monotonic()
@@ -79,6 +82,22 @@ class BinanceFuturesClient:
         self._breaker_opened_at: float | None = None
         self.failure_threshold = failure_threshold
         self.cooldown_seconds = cooldown_seconds
+
+    def configure(
+        self,
+        base_url: str,
+        rate_limit_per_minute: int,
+        request_coalescing_enabled: bool,
+        backoff_strategy: str,
+        base_backoff_ms: int,
+        max_backoff_ms: int,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.rate_limiter.configure(rate_limit_per_minute)
+        self.request_coalescing_enabled = request_coalescing_enabled
+        self.backoff_strategy = backoff_strategy
+        self.base_backoff_ms = base_backoff_ms
+        self.max_backoff_ms = max_backoff_ms
 
     async def close(self) -> None:
         await self._client.aclose()

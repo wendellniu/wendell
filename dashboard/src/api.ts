@@ -339,7 +339,7 @@ export async function fetchCredentialPublicKey(baseUrl: string) {
   );
 }
 
-function pemToDer(pem: string): ArrayBuffer {
+export function pemToDer(pem: string): ArrayBuffer {
   const body = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
   const binary = atob(body);
   const buffer = new ArrayBuffer(binary.length);
@@ -350,7 +350,7 @@ function pemToDer(pem: string): ArrayBuffer {
   return buffer;
 }
 
-function toBase64(bytes: Uint8Array): string {
+export function toBase64(bytes: Uint8Array): string {
   let binary = "";
   bytes.forEach((byte) => { binary += String.fromCharCode(byte); });
   return btoa(binary);
@@ -383,6 +383,73 @@ export async function saveEncryptedCredentials(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ciphertext: toBase64(new Uint8Array(ciphertext)) }),
   });
+}
+
+export async function encryptWithBackendPublicKey(
+  baseUrl: string,
+  payload: Record<string, unknown>,
+) {
+  const { public_key } = await fetchCredentialPublicKey(baseUrl);
+  const key = await crypto.subtle.importKey(
+    "spki",
+    pemToDer(public_key),
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    false,
+    ["encrypt"],
+  );
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: "RSA-OAEP" },
+    key,
+    new TextEncoder().encode(JSON.stringify(payload)),
+  );
+  return toBase64(new Uint8Array(ciphertext));
+}
+
+export type RuntimeConfig = Record<string, string | number | boolean | string[] | null>;
+
+export type RuntimeConfigResponse = RuntimeConfig & {
+  persisted?: boolean;
+  binance_api_key_masked?: string | null;
+  llm_api_key_masked?: string | null;
+};
+
+export async function fetchRuntimeConfig(baseUrl: string) {
+  return requestJson<RuntimeConfigResponse>(`${healthPath(baseUrl)}/api/v1/config`, {}, 1);
+}
+
+export type ConfigAuditEntry = {
+  id: string;
+  changed_by: string;
+  changed_fields: string[];
+  created_at: string;
+};
+
+export async function fetchConfigAudit(baseUrl: string) {
+  return requestJson<ConfigAuditEntry[]>(`${healthPath(baseUrl)}/api/v1/config/audit`, {}, 1);
+}
+
+export async function saveRuntimeConfig(
+  baseUrl: string,
+  values: RuntimeConfig,
+  secrets?: {
+    binanceCredentials?: Record<string, unknown>;
+    llmApiKey?: string;
+  },
+) {
+  const body: Record<string, unknown> = { values };
+  if (secrets?.binanceCredentials || secrets?.llmApiKey) {
+    body.encrypted_binance_credentials = secrets.binanceCredentials
+      ? await encryptWithBackendPublicKey(baseUrl, secrets.binanceCredentials)
+      : undefined;
+    body.encrypted_llm_api_key = secrets.llmApiKey
+      ? await encryptWithBackendPublicKey(baseUrl, { api_key: secrets.llmApiKey })
+      : undefined;
+  }
+  return requestJson<RuntimeConfigResponse>(`${healthPath(baseUrl)}/api/v1/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }, 0);
 }
 
 export async function fetchLLMProviders(baseUrl: string) {

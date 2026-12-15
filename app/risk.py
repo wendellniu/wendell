@@ -43,7 +43,9 @@ class AutoRiskController:
         self.state = RiskState()
         self._requests: deque[float] = deque()
 
-    def parse_symbols(self, value: str) -> set[str]:
+    def parse_symbols(self, value: str | list[str]) -> set[str]:
+        if isinstance(value, list):
+            return {item.strip().upper() for item in value if item.strip()}
         return {item.strip().upper() for item in value.split(",") if item.strip()}
 
     def breaker_open(self) -> bool:
