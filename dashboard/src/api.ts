@@ -151,7 +151,21 @@ export async function fetchStrategies(baseUrl: string) {
 }
 
 export async function fetchSignals(baseUrl: string) {
-  return requestJson<Signal[]>(`${baseUrl}/strategies/signals`, {}, 1);
+  const strategies = await fetchStrategies(baseUrl);
+  const responses = await Promise.all(strategies.map(async (strategy) => {
+    try {
+      return await requestJson<Signal[]>(
+        `${baseUrl}/strategies/${strategy.id}/signals?limit=50`,
+        {},
+        1,
+      );
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      if (status === 404) return [];
+      throw error;
+    }
+  }));
+  return responses.flat();
 }
 
 export async function fetchRiskEvents(baseUrl: string) {
