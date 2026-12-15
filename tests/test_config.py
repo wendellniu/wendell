@@ -81,6 +81,26 @@ def test_invalid_config_returns_serializable_validation_errors(tmp_path):
         assert "ctx" not in errors[0]
 
 
+def test_partial_save_uses_persisted_config_not_stale_memory(tmp_path):
+    config_path = tmp_path / "runtime-config.json"
+    store = RuntimeConfigStore(config_path)
+    settings = Settings()
+    store.save(settings, {"execution_mode": "paper", "auto_trading_enabled": False})
+
+    stale_settings = Settings(auto_trading_enabled=False)
+    stale_settings.live_trading_enabled = True
+    stale_settings.execution_mode = "live"
+    object.__setattr__(stale_settings, "live_trading_enabled", False)
+    audit_entry = store.save(stale_settings, {"auto_trading_enabled": True})
+
+    assert audit_entry["changed_fields"] == ["auto_trading_enabled"]
+    persisted = json.loads(config_path.read_text())
+    assert persisted["config"]["execution_mode"] == "paper"
+    assert persisted["config"]["auto_trading_enabled"] is True
+    assert stale_settings.execution_mode == "paper"
+    assert stale_settings.auto_trading_enabled is True
+
+
 def test_secret_roundtrip_is_not_plaintext(tmp_path, monkeypatch):
     from app import secrets
 
