@@ -3,7 +3,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, loadEnv } from "vite";
 
 const backendTarget =
-  loadEnv(process.env.NODE_ENV ?? "development", process.cwd(), "").VITE_BACKEND_ORIGIN ?? "http://127.0.0.1:8000";
+  loadEnv(process.env.NODE_ENV ?? "development", process.cwd(), "").VITE_BACKEND_ORIGIN ?? "http://127.0.0.1:41000";
 const paperBackendTarget =
   loadEnv(process.env.NODE_ENV ?? "development", process.cwd(), "").VITE_PAPER_BACKEND_ORIGIN ?? "http://127.0.0.1:41010";
 
@@ -18,7 +18,6 @@ export default defineConfig({
       "/paper": {
         target: paperBackendTarget,
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/paper/, ""),
       },
       "/health": {
         target: backendTarget,
@@ -35,7 +34,6 @@ export default defineConfig({
       "/paper": {
         target: paperBackendTarget,
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/paper/, ""),
       },
       "/health": {
         target: backendTarget,

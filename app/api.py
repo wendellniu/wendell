@@ -60,6 +60,8 @@ class AppState:
         self.llm_api_base_url = settings.llm_api_base_url
         self.llm_enabled = True
         self.llm_api_key = settings.llm_api_key
+        self.encrypted_credentials: bytes | None = None
+        self.credentials_configured = False
         self.background_task = None
 
     @property
@@ -289,6 +291,70 @@ async def strategies() -> list[dict[str, Any]]:
         {"id": "llm-market-scan", "name": "LLM Futures Scanner", "status": "configured" if state and state.llm_configured else "unconfigured", "symbol": "ALL_USDT", "parameters": {"max_notional": settings.max_auto_notional_usd, "max_positions": settings.max_auto_positions}},
         {"id": "trend-guard", "name": "Trend Guard", "status": "active", "symbol": "ALL_USDT", "parameters": {"lookback": 3}},
     ]
+
+
+class CredentialStatusResponse(BaseModel):
+    configured: bool
+    persisted: bool
+    key_id: str | None
+    updated_at: str | None
+
+
+@api_router.get("/credentials/status", response_model=CredentialStatusResponse)
+async def credential_status(current: AppState = Depends(get_state)) -> CredentialStatusResponse:
+    return CredentialStatusResponse(
+        configured=current.credentials_configured,
+        persisted=False,
+        key_id="runtime-ephemeral" if current.credentials_configured else None,
+        updated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if current.credentials_configured else None,
+    )
+
+
+@api_router.get("/credentials/public-key")
+async def credential_public_key(current: AppState = Depends(get_state)) -> dict[str, str]:
+    return {"key_id": "runtime-ephemeral", "public_key": current.public_pem}
+
+
+class CredentialSubmission(BaseModel):
+    ciphertext: str
+
+
+@api_router.post("/credentials", response_model=CredentialStatusResponse)
+async def save_credentials(body: CredentialSubmission, current: AppState = Depends(get_state)) -> CredentialStatusResponse:
+    try:
+        ciphertext = base64.b64decode(body.ciphertext)
+        decrypted = current.private_key.decrypt(
+            ciphertext,
+            padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+        )
+        payload = json.loads(decrypted.decode())
+        if not payload.get("api_key") or not payload.get("api_secret"):
+            raise ValueError("api_key and api_secret are required")
+        current.encrypted_credentials = ciphertext
+        current.credentials_configured = True
+    except Exception as error:
+        raise HTTPException(status_code=400, detail="credentials could not be decrypted") from error
+    return await credential_status(current)
+
+
+@api_router.get("/strategies/{strategy_id}/signals")
+async def strategy_signals(strategy_id: str, limit: int = 50, current: AppState = Depends(get_state)) -> list[dict[str, Any]]:
+    if strategy_id != "llm-market-scan":
+        return []
+    signals = []
+    for item in current.decisions.list(min(limit, 100)):
+        if item.get("type") != "decision":
+            continue
+        action = item.get("action")
+        signals.append({
+            "strategy_id": "llm-market-scan",
+            "symbol": item.get("symbol"),
+            "side": {"long": "buy", "short": "sell", "close": "flat", "partial_close": "reduce", "hold": "hold"}.get(action, "unknown"),
+            "action": action,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(item.get("created_at", time.time()))),
+            "reason": item.get("reason", ""),
+        })
+    return signals
 
 
 @api_router.get("/risk/events")

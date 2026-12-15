@@ -6,6 +6,13 @@
     <string>com.charlesniu.quant-dashboard.current</string>
     <key>WorkingDirectory</key>
     <string>/Users/charlesniu/multica_workspaces_desktop-api.multica.ai/europa-qap1-32cd8baa1297/euro-26-b4fdd6ad927d/workdir/wendell/dashboard</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>VITE_BACKEND_ORIGIN</key>
+      <string>http://127.0.0.1:41000</string>
+      <key>VITE_PAPER_BACKEND_ORIGIN</key>
+      <string>http://127.0.0.1:41010</string>
+    </dict>
     <key>ProgramArguments</key>
     <array>
       <string>/bin/bash</string>
