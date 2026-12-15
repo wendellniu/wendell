@@ -113,6 +113,13 @@ export function parseList(value: string): string[] {
     .filter(Boolean);
 }
 
+export function parseIntervalList(value: string): string[] {
+  return value
+    .split(/[\n,]/)
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 export function normalizeBaseUrl(value: string): string {
   return value.trim().replace(/\/$/, "");
 }
