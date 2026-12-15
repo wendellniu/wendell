@@ -20,6 +20,7 @@ import {
   fetchLLMConfig,
   saveLLMConfig,
   clearLLMConfig,
+  requestLLMChatCompletion,
   LOCAL_LLM_PROVIDERS,
   fetchRiskEvents,
   fetchSignals,
@@ -38,6 +39,7 @@ import {
   type PaperRiskEvent,
   type CredentialStatus,
   type LLMConfigStatus,
+  type LLMChatResponse,
   type LLMProviderTemplate,
   type LLMProviderType,
   type RiskEvent,
@@ -62,7 +64,7 @@ type LoadState<T> =
 type Side = "buy" | "sell";
 type OrderType = "limit" | "market";
 type ExecutionMode = "paper" | "live";
-type BottomTab = "orders" | "fills" | "signals" | "risks" | "paper_positions" | "paper_risks" | "logs";
+type BottomTab = "orders" | "fills" | "signals" | "risks" | "paper_positions" | "paper_risks" | "llm" | "logs";
 type LogEntry = { time: string; level: "info" | "error"; message: string };
 type PendingOrder = { side: Side; type: OrderType; quantity: string; price: string };
 
@@ -153,6 +155,12 @@ export default function App() {
   const [llmApiBaseUrl, setLLMApiBaseUrl] = useState("https://api.openai.com/v1");
   const [llmApiKey, setLLMApiKey] = useState("");
   const [llmEnabled, setLLMEnabled] = useState(true);
+  const [llmPrompt, setLLMPrompt] = useState("分析当前 BTCUSDT 短周期趋势，给出操作建议和风险提示。");
+  const [llmTemperature, setLLMTemperature] = useState(0.2);
+  const [llmMaxTokens, setLLMMaxTokens] = useState(1024);
+  const [llmChatLoading, setLLMChatLoading] = useState(false);
+  const [llmChatResult, setLLMChatResult] = useState<LLMChatResponse | null>(null);
+  const [llmChatError, setLLMChatError] = useState<string | null>(null);
   const [selectedCandleTime, setSelectedCandleTime] = useState<number | null>(null);
   const [showAlerts, setShowAlerts] = useState(false);
 
@@ -472,6 +480,30 @@ export default function App() {
     return { symbol: item, price: row ? Number(row.close) : null, favorite: favorites.includes(item) };
   });
 
+  const submitLLMChat = useCallback(async () => {
+    if (!llmPrompt.trim()) return;
+    setLLMChatLoading(true);
+    setLLMChatError(null);
+    setLLMChatResult(null);
+    const messages = [{ role: "user" as const, content: llmPrompt.trim() }];
+    try {
+      const result = await requestLLMChatCompletion(settings.apiBaseUrl, {
+        messages,
+        temperature: llmTemperature,
+        max_tokens: llmMaxTokens,
+        timeout_ms: 45000,
+      });
+      setLLMChatResult(result);
+      appendLog("info", `LLM 调用成功：${result.model} · ${result.latency_ms}ms`);
+    } catch (error) {
+      const message = errorMessage(error);
+      setLLMChatError(message);
+      appendLog("error", `LLM 调用失败：${message}`);
+    } finally {
+      setLLMChatLoading(false);
+    }
+  }, [appendLog, llmMaxTokens, llmPrompt, llmTemperature, settings.apiBaseUrl]);
+
   return (
     <div className="flex h-screen min-w-[1180px] flex-col bg-zinc-950 text-zinc-100">
       <header className="relative flex h-14 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-4">
@@ -591,7 +623,7 @@ export default function App() {
 
           <section className="h-56 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/80">
             <div className="flex h-9 items-center gap-1 border-b border-zinc-800 px-2 text-xs">
-              {([["orders", "订单"], ["fills", "成交"], ["signals", "信号"], ["risks", "风险"], ["paper_positions", "Paper 持仓"], ["paper_risks", "Paper 风控"], ["logs", "日志"]] as [BottomTab, string][]).map(([key, label]) => (
+              {([["orders", "订单"], ["fills", "成交"], ["signals", "信号"], ["risks", "风险"], ["paper_positions", "Paper 持仓"], ["paper_risks", "Paper 风控"], ["llm", "模型"], ["logs", "日志"]] as [BottomTab, string][]).map(([key, label]) => (
                 <button key={key} type="button" onClick={() => setBottomTab(key)} className={`rounded px-2 py-1 ${bottomTab === key ? "bg-zinc-800 text-white" : "text-zinc-400"}`}>{label}</button>
               ))}
             </div>
@@ -667,6 +699,49 @@ export default function App() {
                   ))}
                 </DataTable>
               ) : paperRisks.state === "error" ? <p className="p-3 text-xs text-rose-300">{paperRisks.message}</p> : <LoadBlock state={paperRisks.state} empty={paperRisks.state === "empty" ? paperRisks.message : undefined} />)}
+              {bottomTab === "llm" && (
+                <div className="grid h-full grid-cols-1 gap-2 p-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-zinc-400">
+                      {llmStatus.state === "ready" && llmStatus.data.configured
+                        ? `${llmStatus.data.provider} · ${llmStatus.data.model}`
+                        : "LLM 未配置"}
+                    </div>
+                    <button type="button" className="h-8 rounded bg-sky-600 px-3 text-xs font-medium text-white disabled:opacity-50" disabled={llmChatLoading || !llmPrompt.trim() || (llmStatus.state === "ready" && (!llmStatus.data.configured || !llmStatus.data.enabled))} onClick={() => void submitLLMChat()}>
+                      {llmChatLoading ? "调用中..." : "生成分析"}
+                    </button>
+                  </div>
+                  <textarea className="h-16 resize-none rounded border border-zinc-700 bg-zinc-950 px-2 py-1" value={llmPrompt} onChange={(event) => setLLMPrompt(event.target.value)} placeholder="输入分析要求" />
+                  <div className="grid grid-cols-4 gap-2">
+                    <label className="col-span-2 text-zinc-400">
+                      <span className="mb-1 block">Temperature</span>
+                      <input type="number" min={0} max={2} step={0.1} className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmTemperature} onChange={(event) => setLLMTemperature(Number(event.target.value))} />
+                    </label>
+                    <label className="col-span-2 text-zinc-400">
+                      <span className="mb-1 block">Max Tokens</span>
+                      <input type="number" min={1} max={128000} className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmMaxTokens} onChange={(event) => setLLMMaxTokens(Number(event.target.value))} />
+                    </label>
+                  </div>
+                  {llmChatLoading && (
+                    <div className="rounded bg-sky-500/10 px-2 py-1 text-sky-300">正在请求模型，最长等待 45 秒...</div>
+                  )}
+                  {llmChatError && (
+                    <div className="rounded bg-rose-500/10 px-2 py-1 text-rose-300">{llmChatError}</div>
+                  )}
+                  {llmChatResult && (
+                    <div className="rounded border border-zinc-800 bg-zinc-950 p-2">
+                      <div className="flex justify-between text-zinc-500">
+                        <span>{llmChatResult.provider} · {llmChatResult.model}</span>
+                        <span>{llmChatResult.latency_ms}ms</span>
+                      </div>
+                      <p className="mt-1 whitespace-pre-wrap text-zinc-200">{llmChatResult.content ?? "模型未返回内容"}</p>
+                      <p className="mt-2 text-zinc-500">
+                        Tokens {llmChatResult.usage.total_tokens ?? "—"} · Finish {llmChatResult.finish_reason ?? "—"}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
               {bottomTab === "logs" && (
                 <div className="p-2 font-mono text-xs">
                   {logs.length === 0 ? <p className="py-6 text-center text-zinc-500">暂无日志</p> : logs.map((entry, index) => (

@@ -123,12 +123,13 @@ async function requestJson<T>(
   url: string,
   init: RequestInit = {},
   retries = 0,
+  timeoutMs = 8000,
 ): Promise<T> {
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
       const response = await fetch(url, {
         ...init,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
@@ -289,6 +290,25 @@ export type LLMConfigStatus = {
   updated_at: string | null;
 };
 
+export type LLMChatMessage = {
+  role: "system" | "user" | "assistant";
+  content: string;
+};
+
+export type LLMChatResponse = {
+  id: string;
+  provider: LLMProviderType;
+  model: string;
+  messages: LLMChatMessage[];
+  content: string | null;
+  finish_reason: string | null;
+  usage: Record<string, number>;
+  status: "success" | "error" | "timeout";
+  error: string | null;
+  latency_ms: number;
+  created_at: string;
+};
+
 export async function fetchCredentialStatus(baseUrl: string) {
   return requestJson<CredentialStatus>(`${healthPath(baseUrl)}/api/v1/credentials/status`, {}, 1);
 }
@@ -396,4 +416,25 @@ export async function clearLLMConfig(baseUrl: string) {
   return requestJson<{ cleared: boolean }>(`${healthPath(baseUrl)}/api/v1/llm/config`, {
     method: "DELETE",
   });
+}
+
+export async function requestLLMChatCompletion(
+  baseUrl: string,
+  payload: {
+    messages: LLMChatMessage[];
+    temperature?: number;
+    max_tokens?: number;
+    timeout_ms?: number;
+  },
+) {
+  return requestJson<LLMChatResponse>(
+    `${healthPath(baseUrl)}/api/v1/llm/chat/completions`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    0,
+    45000,
+  );
 }
