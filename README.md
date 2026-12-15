@@ -35,11 +35,11 @@ Open `http://127.0.0.1:8000/health` to verify the service, and `/docs` for the g
 
 ## Dashboard terminal
 
-The dark trading-terminal frontend lives in `dashboard/`. Start the backend first, then run:
+The dark trading-terminal frontend lives in `dashboard/` and combines live terminal and monitoring views. Start the backend first, then run:
 
 ```bash
 cd dashboard
-npm install
+npm ci
 npm run dev
 ```
 
@@ -51,13 +51,17 @@ During development, browser requests use the Vite proxy, so cross-origin CORS er
 
 For the Multica local integration environment, start the dashboard with `VITE_BACKEND_ORIGIN=http://localhost:41000`.
 
-> CORS: when calling the dashboard from another origin, configure FastAPI CORS middleware before production integration.
-
-Run the production build check:
+生产构建检查：
 
 ```bash
 npm run build
 ```
+
+### 安全说明
+
+界面只展示余额、盈亏、仓位与风控等聚合信息，不展示私钥、API secret 或完整账户凭证。策略启停与风控紧急关闭均为高风险操作，必须在二次确认弹窗中明确点击后才会执行。
+
+> CORS：若前端与后端不同源，生产环境需配置 FastAPI CORS 中间件；本地开发使用 Vite 代理可规避。
 
 ## Market data
 
