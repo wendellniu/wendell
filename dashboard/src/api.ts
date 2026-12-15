@@ -274,6 +274,7 @@ export async function fetchOrderFills(baseUrl: string, exchange: string, orderId
 
 export type CredentialStatus = {
   configured: boolean;
+  persisted?: boolean;
   key_id: string | null;
   updated_at: string | null;
 };
@@ -301,6 +302,7 @@ export type LLMConfigStatus = {
   api_base_url: string | null;
   enabled: boolean;
   key_id: string | null;
+  persisted?: boolean;
   updated_at: string | null;
 };
 
@@ -326,41 +328,6 @@ export type LLMChatResponse = {
 export async function fetchCredentialStatus(baseUrl: string) {
   return requestJson<CredentialStatus>(`${healthPath(baseUrl)}/api/v1/credentials/status`, {}, 1);
 }
-
-export type FutureContractSummary = {
-  count: number;
-  symbols: string[];
-};
-
-export type MarketCandidate = {
-  symbol: string;
-  last_price: number;
-  quote_volume_24h: number;
-  price_change_percent: number;
-  funding_rate: number;
-  momentum_15m: number | null;
-  volatility_15m: number | null;
-  trend_up: boolean | null;
-};
-
-export type LLMAutoDecision = {
-  symbol: string;
-  action: string;
-  notional_usd: number;
-  leverage: number;
-  confidence: number;
-  reason: string;
-  invalidation: string;
-};
-
-export type AutoScanResponse = {
-  scanned_symbols: number;
-  candidates: MarketCandidate[];
-  decisions: LLMAutoDecision[];
-  rejected: Array<Record<string, unknown>>;
-  status: string;
-  message: string | null;
-};
 
 export async function fetchCredentialPublicKey(baseUrl: string) {
   return requestJson<{ key_id: string; public_key: string }>(
@@ -392,6 +359,11 @@ export async function saveEncryptedCredentials(
   apiKey: string,
   apiSecret: string,
 ) {
+  const effectiveApiKey = apiKey.trim();
+  const effectiveApiSecret = apiSecret.trim();
+  if (effectiveApiKey.length < 32 || effectiveApiSecret.length < 32) {
+    throw new Error("Binance API Key 和 Secret 都必须是完整凭据（至少 32 字符）");
+  }
   const { public_key } = await fetchCredentialPublicKey(baseUrl);
   const key = await crypto.subtle.importKey(
     "spki",
@@ -400,7 +372,9 @@ export async function saveEncryptedCredentials(
     false,
     ["encrypt"],
   );
-  const plaintext = new TextEncoder().encode(JSON.stringify({ api_key: apiKey, api_secret: apiSecret }));
+  const plaintext = new TextEncoder().encode(
+    JSON.stringify({ api_key: effectiveApiKey, api_secret: effectiveApiSecret }),
+  );
   const ciphertext = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, key, plaintext);
   return requestJson<CredentialStatus>(`${healthPath(baseUrl)}/api/v1/credentials`, {
     method: "POST",
@@ -487,6 +461,48 @@ export async function requestLLMChatCompletion(
     45000,
   );
 }
+
+export type FutureContractSummary = {
+  count: number;
+  symbols: string[];
+};
+
+export type MarketCandidate = {
+  symbol: string;
+  last_price: number;
+  quote_volume_24h: number;
+  price_change_percent: number;
+  funding_rate: number;
+  momentum_5m: number | null;
+  momentum_15m: number | null;
+  momentum_1h: number | null;
+  volatility_15m: number | null;
+  trend_up: boolean | null;
+  depth_bid_usd: number | null;
+  depth_ask_usd: number | null;
+  depth_imbalance: number | null;
+  anomaly: boolean;
+};
+
+export type LLMAutoDecision = {
+  symbol: string;
+  action: string;
+  notional_usd: number;
+  leverage: number;
+  confidence: number;
+  reason: string;
+  invalidation: string;
+};
+
+export type AutoScanResponse = {
+  scanned_symbols: number;
+  candidates: MarketCandidate[];
+  decisions: LLMAutoDecision[];
+  rejected: Array<Record<string, unknown>>;
+  executions: Array<{ decision_id: string; symbol: string; action: string; accepted: boolean; reason?: string }>;
+  status: string;
+  message: string | null;
+};
 
 export async function fetchFuturesUniverse(baseUrl: string) {
   return requestJson<FutureContractSummary>(`${healthPath(baseUrl)}/api/v1/futures/universe`, {}, 1);

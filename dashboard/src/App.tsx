@@ -34,8 +34,6 @@ import {
   type Candle,
   type Health,
   type OrderAction,
-  type AutoScanResponse,
-  type FutureContractSummary,
   type OrderFill,
   type OrderState,
   type PaperAccountSummary,
@@ -44,10 +42,12 @@ import {
   type PaperPosition,
   type PaperRiskEvent,
   type CredentialStatus,
+  type FutureContractSummary,
   type LLMConfigStatus,
   type LLMChatResponse,
   type LLMProviderTemplate,
   type LLMProviderType,
+  type AutoScanResponse,
   type RiskEvent,
   type Signal,
   type StrategyState,
@@ -60,6 +60,7 @@ import {
   saveSettings,
   type DashboardSettings,
 } from "./settings";
+import { LIVE_MAX_NOTIONAL_USDT, resolveOrderQuantity } from "./trading";
 
 type LoadState<T> =
   | { state: "loading" }
@@ -170,6 +171,8 @@ function AccountBar({
     ? "USDT · 实时刷新"
     : live.state === "error" && live.message.includes("credentials")
       ? "未配置凭据"
+      : live.state === "error" && /Invalid API-key|API-key, IP|permissions/i.test(live.message)
+        ? "Binance 拒绝访问：请开启合约权限并放行当前出口 IP"
       : live.state === "error"
         ? live.message
         : "等待凭据";
@@ -239,6 +242,7 @@ export default function App() {
   const [liveArmed, setLiveArmed] = useState(false);
   const [quantity, setQuantity] = useState(settings.defaultQuantity);
   const [price, setPrice] = useState("");
+  const [percentage, setPercentage] = useState(1);
   const [pendingOrder, setPendingOrder] = useState<PendingOrder | null>(null);
   const [order, setOrder] = useState<LoadState<OrderState>>({ state: "empty" });
   const [paperOrder, setPaperOrder] = useState<LoadState<PaperOrderResponse>>({ state: "empty" });
@@ -463,40 +467,16 @@ export default function App() {
   }, [appendLog, settings.apiBaseUrl]);
 
   useEffect(() => {
-    void (async () => {
-      setUniverse({ state: "loading" });
-      try {
-        setUniverse({ state: "ready", data: await fetchFuturesUniverse(settings.apiBaseUrl) });
-      } catch (error) {
-        const status = (error as { status?: number }).status;
-        setUniverse(status === 404 ? { state: "empty" } : { state: "error", message: errorMessage(error) });
-      }
-    })();
-  }, [settings.apiBaseUrl]);
-
-  const runAutoScan = useCallback(async () => {
-    setAutoScanLoading(true);
-    setAutoScan({ state: "loading" });
-    try {
-      const result = await triggerAutoScan(settings.apiBaseUrl, 30, 3);
-      setAutoScan({ state: "ready", data: result });
-      appendLog(result.status === "ok" ? "info" : "error", `全市场扫描：${result.status}`);
-    } catch (error) {
-      const message = errorMessage(error);
-      setAutoScan({ state: "error", message });
-      appendLog("error", `全市场扫描失败：${message}`);
-    } finally {
-      setAutoScanLoading(false);
-    }
-  }, [appendLog, settings.apiBaseUrl]);
-
-  useEffect(() => {
     let cancelled = false;
+    let cooldownUntilMs = 0;
     const loadLiveAccount = async () => {
+      if (Date.now() < cooldownUntilMs) return;
       try {
         const data = await fetchLiveAccountSummary(settings.apiBaseUrl);
+        cooldownUntilMs = 0;
         if (!cancelled) setLiveAccount({ state: "ready", data });
       } catch (error) {
+        cooldownUntilMs = Date.now() + 30_000;
         if (!cancelled) setLiveAccount({ state: "error", message: errorMessage(error) });
       }
     };
@@ -524,6 +504,17 @@ export default function App() {
       }
     })();
   }, [appendLog, settings.apiBaseUrl]);
+
+  useEffect(() => {
+    void (async () => {
+      setUniverse({ state: "loading" });
+      try {
+        setUniverse({ state: "ready", data: await fetchFuturesUniverse(settings.apiBaseUrl) });
+      } catch (error) {
+        setUniverse({ state: "error", message: errorMessage(error) });
+      }
+    })();
+  }, [settings.apiBaseUrl]);
 
   useEffect(() => {
     void (async () => {
@@ -569,6 +560,22 @@ export default function App() {
   }, [latest, previous]);
   const unitPrice = orderType === "limit" ? Number(price || latest?.close || 0) : Number(latest?.close || 0);
   const estimate = unitPrice * Number(quantity || 0);
+  const liveAvailableBalance = liveAccount.state === "ready"
+    ? Number(liveAccount.data.available_balance)
+    : Number.NaN;
+  const orderSizing = resolveOrderQuantity({
+    mode: executionMode,
+    availableBalance: liveAvailableBalance,
+    leverage: 1,
+    price: unitPrice,
+    fraction: percentage,
+  });
+  const displayQuantity = executionMode === "live"
+    ? (orderSizing ? String(orderSizing.quantity) : "")
+    : quantity;
+  const displayEstimate = executionMode === "live" && orderSizing
+    ? orderSizing.notional ?? 0
+    : estimate;
   const healthText = health.state === "ready" ? `${health.data.status} · ${health.data.environment}` : health.state === "error" ? "离线" : "检测中";
   const connected = health.state === "ready";
   const alertCount = [health, candles, strategies, signals, risks, orders, fills, order, paperAccount, paperPositions, paperRisks].filter((item) => item.state === "error").length;
@@ -617,18 +624,29 @@ export default function App() {
         symbol,
         side: request.side,
         order_type: request.type,
-        quantity: request.quantity,
+        quantity: displayQuantity,
         price: request.type === "limit" ? request.price : undefined,
       });
       setOrder({ state: "ready", data });
-      appendLog("info", `下单成功：${request.side.toUpperCase()} ${symbol} ${request.quantity}`);
+      appendLog("info", `下单成功：${request.side.toUpperCase()} ${symbol} ${displayQuantity}`);
     } catch (error) {
       setOrder({ state: "error", message: errorMessage(error) });
       appendLog("error", `下单失败：${errorMessage(error)}`);
     } finally {
       setPendingOrder(null);
     }
-  }, [appendLog, candles, estimate, executionMode, interval, settings.exchange, settings.apiBaseUrl, settings.paperApiBaseUrl, symbol]);
+  }, [
+    appendLog,
+    candles,
+    displayQuantity,
+    executionMode,
+    estimate,
+    interval,
+    settings.apiBaseUrl,
+    settings.exchange,
+    settings.paperApiBaseUrl,
+    symbol,
+  ]);
 
   const runOrderControl = useCallback(async (action: OrderAction) => {
     setOrder({ state: "loading" });
@@ -642,13 +660,10 @@ export default function App() {
     }
   }, [appendLog, orderId, settings.exchange, settings.apiBaseUrl]);
 
-  const scannedSymbols = autoScan.state === "ready" ? autoScan.data.candidates.map((item) => ({ symbol: item.symbol, price: item.last_price })) : [];
-  const dynamicSymbols = [...settings.symbols, ...scannedSymbols.map((item) => item.symbol)].filter((item, index, rows) => rows.indexOf(item) === index);
-  const marketRows = dynamicSymbols.map((item) => {
+  const marketRows = settings.symbols.map((item) => {
     const rows = item === symbol && candles.state === "ready" ? candles.data : [];
     const row = rows.at(-1);
-    const scanned = scannedSymbols.find((candidate) => candidate.symbol === item);
-    return { symbol: item, price: row ? Number(row.close) : scanned?.price ?? null, favorite: favorites.includes(item) };
+    return { symbol: item, price: row ? Number(row.close) : null, favorite: favorites.includes(item) };
   });
 
   const submitLLMChat = useCallback(async () => {
@@ -674,6 +689,22 @@ export default function App() {
       setLLMChatLoading(false);
     }
   }, [appendLog, llmMaxTokens, llmPrompt, llmTemperature, settings.apiBaseUrl]);
+
+  const runAutoScan = useCallback(async () => {
+    setAutoScanLoading(true);
+    setAutoScan({ state: "loading" });
+    try {
+      const result = await triggerAutoScan(settings.apiBaseUrl, 30, 3);
+      setAutoScan({ state: "ready", data: result });
+      appendLog(result.status === "ok" ? "info" : "error", `全市场扫描：${result.status}`);
+    } catch (error) {
+      const message = errorMessage(error);
+      setAutoScan({ state: "error", message });
+      appendLog("error", `全市场扫描失败：${message}`);
+    } finally {
+      setAutoScanLoading(false);
+    }
+  }, [appendLog, settings.apiBaseUrl]);
 
   return (
     <div className="flex h-screen min-w-[1180px] flex-col bg-zinc-950 text-zinc-100">
@@ -709,21 +740,6 @@ export default function App() {
       <main className="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_310px] gap-2 p-2">
         <Card title="市场">
           <div className="h-full overflow-auto">
-            <div className="border-b border-zinc-800 p-3 text-xs">
-              <div className="flex items-center justify-between text-zinc-400">
-                <span>Binance USDT Futures</span>
-                <span>{universe.state === "ready" ? `${universe.data.count}` : "—"}</span>
-              </div>
-              <button type="button" className="mt-2 h-7 w-full rounded bg-sky-600 text-white disabled:opacity-50" disabled={autoScanLoading} onClick={() => void runAutoScan()}>
-                {autoScanLoading ? "扫描中..." : "全市场扫描"}
-              </button>
-              {autoScan.state === "ready" && (
-                <p className="mt-2 text-[11px] text-zinc-500">
-                  候选 {autoScan.data.candidates.length} · 决策 {autoScan.data.decisions.length} · 拒绝 {autoScan.data.rejected.length}
-                </p>
-              )}
-              {autoScan.state === "error" && <p className="mt-2 text-[11px] text-rose-300">{autoScan.message}</p>}
-            </div>
             {marketRows.map((row) => (
               <button key={row.symbol} type="button" onClick={() => setSymbol(row.symbol)} className={`flex w-full items-center justify-between px-3 py-2 text-left text-sm hover:bg-zinc-800 ${row.symbol === symbol ? "bg-zinc-800" : ""}`}>
                 <span className="flex items-center gap-2">
@@ -883,6 +899,34 @@ export default function App() {
                 <div className="grid h-full grid-cols-1 gap-2 p-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-zinc-400">
+                      {universe.state === "ready" ? `全市场 ${universe.data.count} 个 USDT 合约` : "全市场合约加载中"}
+                    </div>
+                    <button type="button" className="h-8 rounded bg-emerald-600 px-3 text-xs font-medium text-white disabled:opacity-50" disabled={autoScanLoading} onClick={() => void runAutoScan()}>
+                      {autoScanLoading ? "扫描中..." : "全市场扫描"}
+                    </button>
+                  </div>
+                  {autoScan.state === "ready" && (
+                    <div className="rounded border border-zinc-800 bg-zinc-950 p-2">
+                      <div className="text-zinc-500">
+                        扫描 {autoScan.data.scanned_symbols} · 候选 {autoScan.data.candidates.length} · 决策 {autoScan.data.decisions.length} · 执行 {autoScan.data.executions?.length ?? 0}
+                      </div>
+                      {autoScan.data.decisions.map((decision, index) => (
+                        <div key={`${decision.symbol}-${index}`} className="mt-2 border-t border-zinc-800 pt-2">
+                          <div className="flex justify-between text-zinc-500">
+                            <span>{decision.symbol} · {decision.action}</span>
+                            <span>置信度 {(decision.confidence * 100).toFixed(0)}%</span>
+                          </div>
+                          <p className="mt-1 text-zinc-300">{decision.reason}</p>
+                          <p className="mt-1 text-amber-300">失效：{decision.invalidation}</p>
+                          <p className="mt-1 text-zinc-500">建议 {decision.notional_usd} USD · {decision.leverage}x</p>
+                        </div>
+                      ))}
+                      {autoScan.data.status !== "ok" && <p className="mt-2 text-amber-300">{autoScan.data.message ?? autoScan.data.status}</p>}
+                    </div>
+                  )}
+                  {autoScan.state === "error" && <p className="text-rose-300">{autoScan.message}</p>}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-zinc-400">
                       {llmStatus.state === "ready" && llmStatus.data.configured
                         ? `${llmStatus.data.provider} · ${llmStatus.data.model}`
                         : "LLM 未配置"}
@@ -902,26 +946,6 @@ export default function App() {
                       <input type="number" min={1} max={128000} className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmMaxTokens} onChange={(event) => setLLMMaxTokens(Number(event.target.value))} />
                     </label>
                   </div>
-                  {autoScan.state === "ready" && autoScan.data.decisions.length > 0 && (
-                    <div className="space-y-2">
-                      {autoScan.data.decisions.map((decision, index) => (
-                        <div key={`${decision.symbol}-${index}`} className="rounded border border-zinc-800 bg-zinc-950 p-2">
-                          <div className="flex justify-between text-zinc-500">
-                            <span>{decision.symbol} · {decision.action}</span>
-                            <span>置信度 {(decision.confidence * 100).toFixed(0)}%</span>
-                          </div>
-                          <p className="mt-1 text-zinc-300">{decision.reason}</p>
-                          <p className="mt-1 text-amber-300">失效：{decision.invalidation}</p>
-                          <p className="mt-1 text-zinc-500">建议 {decision.notional_usd} USD · {decision.leverage}x</p>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {autoScan.state === "ready" && autoScan.data.status !== "ok" && (
-                    <div className="rounded bg-amber-500/10 px-2 py-1 text-amber-300">
-                      {autoScan.data.message ?? autoScan.data.status}
-                    </div>
-                  )}
                   {llmChatLoading && (
                     <div className="rounded bg-sky-500/10 px-2 py-1 text-sky-300">正在请求模型，最长等待 45 秒...</div>
                   )}
@@ -984,15 +1008,30 @@ export default function App() {
               </label>
               <label className="col-span-2 text-xs text-zinc-400">
                 <span className="mb-1 block">数量</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2 text-sm" value={quantity} onChange={(event) => setQuantity(event.target.value)} />
+                <input
+                  className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2 text-sm"
+                  value={displayQuantity}
+                  onChange={(event) => setQuantity(event.target.value)}
+                  readOnly={executionMode === "live"}
+                />
               </label>
               <div className="col-span-2 grid grid-cols-4 gap-1">
                 {[0.1, 0.25, 0.5, 1].map((ratio) => (
-                  <button key={ratio} type="button" className="h-7 rounded bg-zinc-800 text-xs" onClick={() => setQuantity(((settings.paperBalance * ratio) / Math.max(unitPrice || Number(latest?.close || 1), Number.EPSILON)).toFixed(4))}>{ratio * 100}%</button>
+                  <button
+                    key={ratio}
+                    type="button"
+                    className={`h-7 rounded bg-zinc-800 text-xs ${executionMode === "live" && percentage === ratio ? "bg-zinc-600 text-white" : ""}`}
+                    onClick={() => setPercentage(ratio)}
+                  >{ratio * 100}%</button>
                 ))}
               </div>
-              <p className="col-span-2 text-xs text-zinc-400">预估金额：<span className="text-zinc-200">{estimate.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT</span></p>
-              <button type="button" className={`col-span-2 h-9 rounded text-sm font-semibold ${side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} onClick={() => setPendingOrder({ side, type: orderType, quantity, price })}>确认 {executionMode === "paper" ? "Paper" : "实盘"} {side === "buy" ? "买入" : "卖出"}</button>
+              <p className="col-span-2 text-xs text-zinc-400">
+                预估名义金额：<span className="text-zinc-200">{displayEstimate.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT</span>
+                {executionMode === "live" && orderSizing?.truncated && (
+                  <span className="ml-2 text-amber-400">已按 {LIVE_MAX_NOTIONAL_USDT} USDT 名义上限截断</span>
+                )}
+              </p>
+              <button type="button" className={`col-span-2 h-9 rounded text-sm font-semibold ${side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} onClick={() => setPendingOrder({ side, type: orderType, quantity: displayQuantity, price })}>确认 {executionMode === "paper" ? "Paper" : "实盘"} {side === "buy" ? "买入" : "卖出"}</button>
               {executionMode === "paper" && paperOrder.state === "ready" && (
                 <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">
                   Paper 仓位 {paperOrder.data.position.position_id.slice(0, 8)} · {paperOrder.data.position.side} · {paperOrder.data.position.notional} USDT
@@ -1045,7 +1084,7 @@ export default function App() {
               <div className="flex justify-between"><dt>类型</dt><dd>{pendingOrder.type === "limit" ? "限价" : "市价"}</dd></div>
               <div className="flex justify-between"><dt>数量</dt><dd>{pendingOrder.quantity}</dd></div>
               <div className="flex justify-between"><dt>价格</dt><dd>{pendingOrder.type === "limit" ? pendingOrder.price || "—" : "市价"}</dd></div>
-              <div className="flex justify-between"><dt>预估</dt><dd>{estimate.toFixed(2)} USDT</dd></div>
+              <div className="flex justify-between"><dt>预估</dt><dd>{displayEstimate.toFixed(2)} USDT</dd></div>
             </dl>
             <p className={`mt-3 rounded px-2 py-1 text-xs ${executionMode === "paper" ? "bg-emerald-500/10 text-emerald-300" : "bg-rose-500/10 text-rose-300"}`}>
               {executionMode === "paper" ? "Paper 模式：使用模拟账户，不发送交易所实盘请求。" : "实盘模式：将发送真实交易所请求，请再次确认。"}
@@ -1100,7 +1139,7 @@ export default function App() {
               </label>
               <label className="text-zinc-400">
                 <span className="mb-1 block">交易所</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.exchange} disabled readOnly />
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.exchange} onChange={(event) => setDraftSettings({ ...draftSettings, exchange: event.target.value })} />
               </label>
               <label className="text-zinc-400">
                 <span className="mb-1 block">K 线数量</span>
@@ -1127,24 +1166,34 @@ export default function App() {
                   <span className="font-medium text-zinc-200">实盘凭据（加密传输）</span>
                   {credentialStatus.state === "ready" && (
                     <span className={credentialStatus.data.configured ? "text-emerald-400" : "text-zinc-400"}>
-                      {credentialStatus.data.configured ? "已配置" : "未配置"}
+                      {credentialStatus.data.configured
+                        ? credentialStatus.data.persisted
+                          ? "已配置 · 已落盘"
+                          : "已配置"
+                        : "未配置"}
                     </span>
                   )}
                 </div>
                 <div className="mt-2 grid grid-cols-2 gap-2">
-                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" placeholder="API Key" value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
-                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" placeholder="API Secret" type="password" value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} />
+                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" name="binance-api-key" placeholder="API Key" autoComplete="off" spellCheck={false} value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
+                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" name="binance-api-secret" placeholder="API Secret" type="password" autoComplete="new-password" spellCheck={false} value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} />
                 </div>
-                <button type="button" className="mt-2 h-8 rounded bg-zinc-800 px-3" disabled={!apiKey || !apiSecret} onClick={() => {
+                {apiKey.length > 0 || apiSecret.length > 0 ? (
+                  <p className="mt-1 text-[11px] text-zinc-500">
+                    输入长度：Key {apiKey.trim().length} / Secret {apiSecret.trim().length}（最低 32）
+                  </p>
+                ) : null}
+                <button type="button" className="mt-2 h-8 rounded bg-zinc-800 px-3" disabled={apiKey.trim().length < 32 || apiSecret.trim().length < 32} onClick={() => {
                   void (async () => {
                     try {
                       const status = await saveEncryptedCredentials(settings.apiBaseUrl, apiKey, apiSecret);
                       setCredentialStatus({ state: "ready", data: status });
                       setApiKey("");
                       setApiSecret("");
-                      appendLog("info", "实盘凭据已加密保存");
+                      appendLog("info", status.persisted ? "实盘凭据已加密落盘" : "实盘凭据已加密保存");
                     } catch (error) {
                       appendLog("error", `凭据保存失败：${errorMessage(error)}`);
+                      setCredentialStatus({ state: "error", message: errorMessage(error) });
                     }
                   })();
                 }}>加密保存</button>
@@ -1154,7 +1203,9 @@ export default function App() {
                   <span className="font-medium text-zinc-200">LLM Provider（密钥加密传输）</span>
                   {llmStatus.state === "ready" && (
                     <span className={llmStatus.data.configured ? "text-emerald-400" : "text-zinc-400"}>
-                      {llmStatus.data.configured ? (llmStatus.data.enabled ? "已启用" : "已配置") : "未配置"}
+                      {llmStatus.data.configured
+                        ? `${llmStatus.data.enabled ? "已启用" : "已配置"}${llmStatus.data.persisted ? " · 已落盘" : ""}`
+                        : "未配置"}
                     </span>
                   )}
                 </div>

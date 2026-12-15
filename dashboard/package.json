@@ -5,10 +5,11 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {
-    "lightweight-charts": "4.2.3",
+    "lightweight-charts": "^4.2.3",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
@@ -19,6 +20,7 @@
     "@vitejs/plugin-react": "^5.1.4",
     "tailwindcss": "^4.1.17",
     "typescript": "^5.9.3",
-    "vite": "^7.2.7"
+    "vite": "^7.2.7",
+    "vitest": "^4.0.15"
   }
 }

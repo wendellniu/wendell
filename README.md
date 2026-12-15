@@ -61,7 +61,7 @@ npm run build
 
 ## Market data
 
-- `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches Binance Futures candles through the adapter.
+- `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches Binance spot candles through the adapter.
 - `GET /api/v1/orders/binance` returns the current Binance order list consumed by the terminal.
 - The terminal uses `limit=180`, renders candlesticks and volume with `lightweight-charts`, and supports period switching, crosshair, zoom, and fit-to-content.
 - Add `persist=true` to upsert the returned candles into PostgreSQL.
@@ -74,35 +74,3 @@ npm run build
 - Exchange adapters stay in adapter modules; domain code consumes only normalized models and interfaces.
 - Services share PostgreSQL sessions through `DatabaseSessionManager` and Redis clients through `RedisManager`.
 - New configuration values are added to `Settings` so they remain typed and documented through `.env.example`.
-
-## Automated futures scan
-
-The backend discovers every active USDT Futures contract from `/fapi/v1/exchangeInfo`; there is no symbol allowlist. The scanner filters by 24-hour quote volume, adds funding rate, 15-minute momentum, volatility, and trend context, then asks the configured LLM for one schema-validated decision.
-
-- `GET /api/v1/futures/universe` — dynamic contract universe.
-- `POST /api/v1/auto/scan` — run the prefilter and LLM decision pass.
-- `GET /api/v1/auto/status` — scanner progress, candidate/decision counts, and safety state.
-- `GET /api/v1/auto/execution-log` — Paper execution results.
-- `GET /api/v1/auto/risk-audit` — accepted/rejected auto decisions.
-- `GET /api/v1/auto/scan/last` — return the latest scan result.
-- `GET /api/v1/auto/decisions` — decision and rejection journal.
-
-The auto loop starts with the API process. It reloads `exchangeInfo`, filters by liquidity, enriches 5m/15m/1h momentum, trend, volatility, funding, open-interest, depth, and anomaly context, validates each LLM decision against a strict schema, then applies centralized risk controls before Paper execution.
-
-## Risk controls
-
-- `50 USD` maximum opening/partial-close notional.
-- Maximum two automatic positions and `3x` automatic leverage.
-- Configurable whitelist/blacklist and daily loss limit.
-- Exchange rate limiting, retry backoff, market-data circuit breaker, and decision-risk audit.
-- `KILL_SWITCH_ENABLED=true` blocks every automatic order.
-
-Paper is the only automatic execution path. `LIVE_TRADING_ENABLED` and `LIVE_AUTO_TRADING_ENABLED` default to false; live submission remains separately guarded.
-
-## Production
-
-```bash
-./scripts/start-production.sh
-```
-
-This starts Dashboard `5173`, API `41000`, and Paper API `41010`. Logs are written to `logs/` and process handles to `pids/`. Use `Ctrl+C` to stop the foreground launcher; use the included `Procfile` with a process manager for detached deployment. Keep `LIVE_*` flags off until credentials, Futures permission, and IP allowlist are independently verified.
