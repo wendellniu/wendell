@@ -74,6 +74,50 @@ class RiskEvent:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+@dataclass(slots=True, frozen=True)
+class RiskRuleConfig:
+    max_open_positions: int = 2
+    max_notional: Decimal = Decimal("50")
+    max_total_exposure: Decimal = Decimal("150")
+    max_position_concentration: Decimal = Decimal("0.25")
+    max_drawdown: Decimal = Decimal("0.05")
+    stop_loss: Decimal = Decimal("0.015")
+    profit_target: Decimal = Decimal("0.02")
+    min_confidence: float = 0.6
+    max_leverage: Decimal = Decimal("20")
+    market_data_max_age_seconds: int = 180
+    blacklisted_symbols: frozenset[str] = frozenset({"BADUSDT"})
+    kill_switch: bool = False
+
+
+@dataclass(slots=True)
+class RiskConfigEvent:
+    request_id: str
+    actor: str
+    changed_fields: dict[str, object]
+    accepted: bool
+    reason: str | None
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+@dataclass(slots=True)
+class RiskPositionAction:
+    position_id: str
+    symbol: str
+    action: Literal["close"]
+    reason: str
+    return_pct: Decimal
+
+
+@dataclass(slots=True)
+class RiskStatus:
+    config: RiskRuleConfig
+    equity: Decimal
+    total_exposure: Decimal
+    drawdown: Decimal
+    position_actions: list[RiskPositionAction]
+
+
 @dataclass(slots=True)
 class PaperPosition:
     position_id: str

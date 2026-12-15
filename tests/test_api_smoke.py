@@ -47,4 +47,11 @@ def test_paper_api_evaluate_account_and_risk():
         assert client.get("/api/v1/account/summary").status_code == 200
         assert client.get("/api/v1/auto/positions").status_code == 200
         assert client.get("/api/v1/risk/events").status_code == 200
+        assert client.get("/api/v1/risk/config").json()["max_notional"] == "50"
+        assert client.post(
+            "/api/v1/risk/config",
+            json={"max_position_concentration": "0.4"},
+        ).json()["max_position_concentration"] == "0.4"
+        assert client.get("/api/v1/risk/config/history").json()[-1]["accepted"] is True
+        assert client.get("/api/v1/risk/status").status_code == 200
         assert client.get("/api/v1/metrics/latency").json()["decision_latency_avg_ms"] is not None

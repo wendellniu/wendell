@@ -41,6 +41,42 @@ def test_rejects_third_open_position():
         engine.open_position("BTCUSDT", "long", make_signal(), candles)
 
 
+def test_risk_rules_update_without_restart_and_are_audited():
+    engine = PaperTradingEngine(Decimal("1000"))
+    engine.update_risk_rules("test", max_notional=Decimal("100"), max_total_exposure=Decimal("150"))
+    candles = make_candles(5)
+    first = engine.open_position("BTCUSDT", "long", make_signal(), candles, Decimal("60"))
+    assert first.notional <= Decimal("100")
+
+    history = engine.risk_config_events
+    assert history[-1].accepted is True
+    assert history[-1].changed_fields["max_notional"] == Decimal("100")
+
+
+def test_rejects_total_exposure_and_concentration():
+    engine = PaperTradingEngine(Decimal("1000"))
+    candles = make_candles(5)
+    engine.update_risk_rules("test", max_total_exposure=Decimal("60"))
+    engine.open_position("BTCUSDT", "long", make_signal(), candles, Decimal("50"))
+    with pytest.raises(RiskRejectedError, match="projected exposure"):
+        engine.open_position("BTCUSDT", "long", make_signal(), candles, Decimal("10.01"))
+
+    second_engine = PaperTradingEngine(Decimal("1000"))
+    second_engine.update_risk_rules("test", max_position_concentration=Decimal("0.04"))
+    with pytest.raises(RiskRejectedError, match="projected concentration"):
+        second_engine.open_position("BTCUSDT", "long", make_signal(), candles, Decimal("50"))
+
+
+def test_risk_status_reports_stop_loss_action():
+    engine = PaperTradingEngine(Decimal("1000"))
+    candles = make_candles(5)
+    position = engine.open_position("BTCUSDT", "long", make_signal(), candles, Decimal("50"))
+    status = engine.risk_status({"BTCUSDT": Decimal("99")})
+    assert status.drawdown > Decimal("0")
+    assert status.position_actions[0].position_id == position.position_id
+    assert status.position_actions[0].reason == "stop loss"
+
+
 def test_rejects_low_confidence_stale_unclosed_and_kill_switch():
     engine = PaperTradingEngine()
     with pytest.raises(RiskRejectedError, match="confidence"):

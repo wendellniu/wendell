@@ -73,6 +73,21 @@ class KillSwitchRequest(BaseModel):
     enabled: bool
 
 
+class RiskRuleUpdateRequest(BaseModel):
+    max_open_positions: int | None = None
+    max_notional: Decimal | None = None
+    max_total_exposure: Decimal | None = None
+    max_position_concentration: Decimal | None = None
+    max_drawdown: Decimal | None = None
+    stop_loss: Decimal | None = None
+    profit_target: Decimal | None = None
+    min_confidence: float | None = None
+    max_leverage: Decimal | None = None
+    market_data_max_age_seconds: int | None = None
+    blacklisted_symbols: list[str] | None = None
+    kill_switch: bool | None = None
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "environment": "paper"}
@@ -135,6 +150,8 @@ def _json_ready(value):
         return {key: _json_ready(item) for key, item in asdict(value).items()}
     if isinstance(value, Decimal):
         return str(value)
+    if isinstance(value, (set, frozenset)):
+        return [_json_ready(item) for item in value]
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, dict):
@@ -228,6 +245,32 @@ def account_summary(symbol: str | None = None, price: Decimal | None = None) -> 
 @app.get("/api/v1/risk/events")
 def risk_events() -> list[dict]:
     return [_json_ready(item) for item in engine.risk_events]
+
+
+@app.get("/api/v1/risk/config")
+def risk_config() -> dict:
+    return _json_ready(engine.risk_config)
+
+
+@app.get("/api/v1/risk/config/history")
+def risk_config_history() -> list[dict]:
+    return [_json_ready(item) for item in engine.risk_config_events]
+
+
+@app.post("/api/v1/risk/config")
+def update_risk_config(request: RiskRuleUpdateRequest) -> dict:
+    changes = request.model_dump(exclude_unset=True)
+    try:
+        config = engine.update_risk_rules("api", **changes)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return _json_ready(config)
+
+
+@app.get("/api/v1/risk/status")
+def risk_status(symbol: str | None = None, price: Decimal | None = None) -> dict:
+    price_by_symbol = {symbol: price} if symbol and price is not None else None
+    return _json_ready(engine.risk_status(price_by_symbol))
 
 
 @app.get("/api/v1/metrics/latency")

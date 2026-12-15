@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -11,7 +12,11 @@ from app.domain.models import (
     Candle,
     PaperPosition,
     ProfessionalSignal,
+    RiskConfigEvent,
     RiskEvent,
+    RiskRuleConfig,
+    RiskPositionAction,
+    RiskStatus,
     Side,
     TradeRecord,
     utc_now,
@@ -26,9 +31,6 @@ SLIPPAGE_RATE = Decimal("0.0005")
 PROFIT_TARGET = Decimal("0.02")
 STOP_LOSS = Decimal("0.015")
 MAX_DRAWDOWN = Decimal("0.05")
-MIN_CONFIDENCE = Decimal("0.6")
-
-
 class RiskRejectedError(RuntimeError):
     def __init__(self, reason: str, event: RiskEvent):
         super().__init__(reason)
@@ -44,12 +46,27 @@ class PaperTradingEngine:
         self.positions: dict[str, PaperPosition] = {}
         self.trades: list[TradeRecord] = []
         self.risk_events: list[RiskEvent] = []
+        self.risk_config_events: list[RiskConfigEvent] = []
+        self.risk_config = RiskRuleConfig(
+            max_open_positions=MAX_OPEN_POSITIONS,
+            max_notional=MAX_NOTIONAL,
+        )
         self.decisions: list[ProfessionalSignal] = []
         self.latencies_ms: list[float] = []
         self.rtt_ms: list[float] = []
-        self.kill_switch = False
-        self.blacklist: set[str] = {"BADUSDT"}
         self.signal_engine = ProfessionalSignalEngine()
+
+    @property
+    def kill_switch(self) -> bool:
+        return self.risk_config.kill_switch
+
+    @kill_switch.setter
+    def kill_switch(self, enabled: bool) -> None:
+        self.update_risk_rules("runtime", kill_switch=enabled)
+
+    @property
+    def blacklist(self) -> frozenset[str]:
+        return self.risk_config.blacklisted_symbols
 
     @property
     def open_positions(self) -> list[PaperPosition]:
@@ -83,6 +100,71 @@ class PaperTradingEngine:
         event = self._event(request_id, action, symbol, False, reason, started)
         raise RiskRejectedError(reason, event)
 
+    def update_risk_rules(self, actor: str = "api", request_id: str | None = None, **changes: object) -> RiskRuleConfig:
+        request_id = request_id or uuid.uuid4().hex
+        editable = set(RiskRuleConfig.__slots__)
+        unknown = set(changes) - editable
+        if unknown:
+            reason = f"unknown fields: {', '.join(sorted(unknown))}"
+            self.risk_config_events.append(RiskConfigEvent(request_id, actor, dict(changes), False, reason))
+            raise ValueError(reason)
+
+        updated = dict(changes)
+        if "blacklisted_symbols" in updated:
+            updated["blacklisted_symbols"] = frozenset(updated["blacklisted_symbols"])
+        positive_fields = (
+            "max_notional",
+            "max_total_exposure",
+            "max_leverage",
+            "stop_loss",
+            "profit_target",
+            "max_drawdown",
+            "max_position_concentration",
+        )
+        for field in positive_fields:
+            value = updated.get(field)
+            if value is not None and (not isinstance(value, Decimal) or value <= 0):
+                reason = f"{field} must be positive"
+                self.risk_config_events.append(RiskConfigEvent(request_id, actor, dict(changes), False, reason))
+                raise ValueError(reason)
+        if "max_open_positions" in updated and updated["max_open_positions"] < 1:
+            self.risk_config_events.append(RiskConfigEvent(request_id, actor, dict(changes), False, "max_open_positions must be positive"))
+            raise ValueError("max_open_positions must be positive")
+        if "market_data_max_age_seconds" in updated and updated["market_data_max_age_seconds"] < 1:
+            self.risk_config_events.append(RiskConfigEvent(request_id, actor, dict(changes), False, "market_data_max_age_seconds must be positive"))
+            raise ValueError("market_data_max_age_seconds must be positive")
+        if "min_confidence" in updated and not Decimal("0") <= Decimal(str(updated["min_confidence"])) <= Decimal("1"):
+            self.risk_config_events.append(RiskConfigEvent(request_id, actor, dict(changes), False, "min_confidence must be between 0 and 1"))
+            raise ValueError("min_confidence must be between 0 and 1")
+
+        self.risk_config = replace(self.risk_config, **updated)
+        self.risk_config_events.append(RiskConfigEvent(request_id, actor, dict(changes), True, None))
+        return self.risk_config
+
+    def risk_status(self, price_by_symbol: Mapping[str, Decimal] | None = None) -> RiskStatus:
+        summary = self.account_summary(price_by_symbol)
+        equity = summary.balance + summary.unrealized_pnl
+        total_exposure = sum((position.notional for position in self.open_positions), Decimal("0"))
+        drawdown = max(Decimal("0"), (self.initial_balance - equity) / self.initial_balance)
+        actions: list[RiskPositionAction] = []
+        prices = price_by_symbol or {}
+
+        for position in self.open_positions:
+            price = prices.get(position.symbol, position.last_price)
+            signed = Decimal("1") if position.side == "long" else Decimal("-1")
+            return_pct = (price - position.entry_price) * signed / position.entry_price
+            if drawdown >= self.risk_config.max_drawdown:
+                reason = "max drawdown"
+            elif return_pct <= -self.risk_config.stop_loss:
+                reason = "stop loss"
+            elif return_pct >= self.risk_config.profit_target:
+                reason = "profit target"
+            else:
+                continue
+            actions.append(RiskPositionAction(position.position_id, position.symbol, "close", reason, return_pct))
+
+        return RiskStatus(self.risk_config, equity, total_exposure, drawdown, actions)
+
     def open_position(
         self,
         symbol: str,
@@ -103,23 +185,45 @@ class PaperTradingEngine:
             self._reject(request_id, "open", symbol, "symbol blacklisted", started)
         if signal.symbol != symbol or signal.direction != side:
             self._reject(request_id, "open", symbol, "signal direction mismatch", started)
-        if signal.confidence < float(MIN_CONFIDENCE):
-            self._reject(request_id, "open", symbol, "signal confidence below 0.6", started)
+        if signal.confidence < self.risk_config.min_confidence:
+            self._reject(request_id, "open", symbol, f"signal confidence below {self.risk_config.min_confidence}", started)
         if not reference_candles:
             self._reject(request_id, "open", symbol, "market data missing", started)
         if not reference_candles[-1].closed:
             self._reject(request_id, "open", symbol, "latest candle not closed", started)
-        if utc_now() - reference_candles[-1].open_time > timedelta(minutes=3):
+        if utc_now() - reference_candles[-1].open_time > timedelta(seconds=self.risk_config.market_data_max_age_seconds):
             self._reject(request_id, "open", symbol, "market data stale", started)
-        if len(self.open_positions) >= MAX_OPEN_POSITIONS:
-            self._reject(request_id, "open", symbol, f"max {MAX_OPEN_POSITIONS} open positions", started)
+        if len(self.open_positions) >= self.risk_config.max_open_positions:
+            self._reject(request_id, "open", symbol, f"max {self.risk_config.max_open_positions} open positions", started)
         requested = notional if notional is not None else signal.recommended_amount
         if requested <= 0:
             self._reject(request_id, "open", symbol, "requested amount invalid", started)
-        if requested > MAX_NOTIONAL:
-            self._reject(request_id, "open", symbol, f"notional exceeds {MAX_NOTIONAL} USD hard cap", started)
-        if leverage <= 0 or leverage > 20:
-            self._reject(request_id, "open", symbol, "leverage outside 1-20", started)
+        if requested > self.risk_config.max_notional:
+            self._reject(request_id, "open", symbol, f"notional exceeds {self.risk_config.max_notional} USD hard cap", started)
+        if leverage <= 0 or leverage > self.risk_config.max_leverage:
+            self._reject(request_id, "open", symbol, "leverage outside allowed range", started)
+
+        current_exposure = sum((position.notional for position in self.open_positions), Decimal("0"))
+        projected_exposure = current_exposure + requested
+        if projected_exposure > self.risk_config.max_total_exposure:
+            self._reject(
+                request_id,
+                "open",
+                symbol,
+                f"projected exposure {projected_exposure} exceeds {self.risk_config.max_total_exposure}",
+                started,
+            )
+        summary = self.account_summary()
+        equity = summary.balance + summary.unrealized_pnl
+        projected_concentration = projected_exposure / equity if equity else Decimal("1")
+        if projected_concentration > self.risk_config.max_position_concentration:
+            self._reject(
+                request_id,
+                "open",
+                symbol,
+                f"projected concentration {projected_concentration:.2%} exceeds {self.risk_config.max_position_concentration:.2%}",
+                started,
+            )
 
         entry_price = reference_candles[-1].close
         if side == "long":
@@ -128,8 +232,8 @@ class PaperTradingEngine:
             entry_price *= Decimal("1") - SLIPPAGE_RATE
         quantity = (requested / entry_price).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
         actual_notional = quantity * entry_price
-        if actual_notional > MAX_NOTIONAL:
-            quantity = (MAX_NOTIONAL / entry_price).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+        if actual_notional > self.risk_config.max_notional:
+            quantity = (self.risk_config.max_notional / entry_price).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
             actual_notional = quantity * entry_price
         fee = actual_notional * FEE_RATE
         position_id = uuid.uuid4().hex
@@ -205,8 +309,8 @@ class PaperTradingEngine:
         summary = self.account_summary()
         equity = summary.balance + summary.unrealized_pnl
         drawdown = (self.initial_balance - equity) / self.initial_balance
-        if drawdown >= MAX_DRAWDOWN or return_pct <= -STOP_LOSS or return_pct >= PROFIT_TARGET:
-            if return_pct >= PROFIT_TARGET and drawdown < MAX_DRAWDOWN and fraction < Decimal("1"):
+        if drawdown >= self.risk_config.max_drawdown or return_pct <= -self.risk_config.stop_loss or return_pct >= self.risk_config.profit_target:
+            if return_pct >= self.risk_config.profit_target and drawdown < self.risk_config.max_drawdown and fraction < Decimal("1"):
                 fraction = Decimal("0.5")
             else:
                 fraction = Decimal("1")
