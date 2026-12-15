@@ -116,6 +116,92 @@ function DataTable({ headings, children }: { headings: string[]; children: React
   );
 }
 
+function formatAmount(value: string | number) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed)
+    ? parsed.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : "—";
+}
+
+function formatSignedPercent(value: string | number) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed)
+    ? `${parsed >= 0 ? "+" : ""}${(parsed * 100).toFixed(2)}%`
+    : "—";
+}
+
+function AccountMetric({ label, value, hint, tone = "default" }: {
+  label: string;
+  value: string;
+  hint?: string;
+  tone?: "default" | "positive" | "negative";
+}) {
+  const valueClass = tone === "positive"
+    ? "text-emerald-400"
+    : tone === "negative"
+      ? "text-rose-400"
+      : "text-zinc-100";
+  return (
+    <div className="min-w-0 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2">
+      <p className="truncate text-[11px] uppercase tracking-wide text-zinc-500">{label}</p>
+      <p className={`mt-1 truncate text-lg font-semibold tabular-nums ${valueClass}`}>{value}</p>
+      {hint && <p className="mt-0.5 truncate text-[11px] text-zinc-500">{hint}</p>}
+    </div>
+  );
+}
+
+function AccountBar({
+  paper,
+  live,
+}: {
+  paper: LoadState<PaperAccountSummary>;
+  live: LoadState<LiveAccountSummary>;
+}) {
+  const paperReturn = paper.state === "ready" ? Number(paper.data.total_return_rate) : 0;
+  const liveReturn = live.state === "ready" ? Number(live.data.unrealized_return_rate) : 0;
+  const livePnl = live.state === "ready" ? Number(live.data.unrealized_pnl) : 0;
+  const liveReturnTone = live.state === "ready" && liveReturn > 0 ? "positive" : live.state === "ready" && liveReturn < 0 ? "negative" : "default";
+  const paperReturnTone = paper.state === "ready" && paperReturn > 0 ? "positive" : paper.state === "ready" && paperReturn < 0 ? "negative" : "default";
+
+  return (
+    <div className="shrink-0 border-b border-zinc-800 bg-zinc-950/95 px-3 py-2">
+      <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,1fr)] gap-3">
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900/80 p-3">
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-amber-400" />
+              <span className="text-sm font-semibold text-zinc-100">实盘账户</span>
+            </div>
+            <span className="text-[11px] text-zinc-500">{live.state === "ready" ? "USDT · 实时刷新" : live.state === "error" ? live.message : "等待凭据"}</span>
+          </div>
+          <div className="grid grid-cols-5 gap-2">
+            <AccountMetric label="余额" value={live.state === "ready" ? formatAmount(live.data.wallet_balance) : "—"} hint="Wallet Balance" />
+            <AccountMetric label="未实现收益率" value={live.state === "ready" ? formatSignedPercent(liveReturn) : "—"} tone={liveReturnTone} hint="Unrealized ROI" />
+            <AccountMetric label="未实现盈亏" value={live.state === "ready" ? formatAmount(livePnl) : "—"} hint="USDT" />
+            <AccountMetric label="可用余额" value={live.state === "ready" ? formatAmount(live.data.available_balance) : "—"} hint="Available" />
+            <AccountMetric label="占用保证金" value={live.state === "ready" ? formatAmount(live.data.initial_margin) : "—"} hint="Initial Margin" />
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-emerald-400" />
+              <span className="text-sm font-semibold text-zinc-100">模拟账户</span>
+            </div>
+            <span className="text-[11px] text-zinc-500">{paper.state === "ready" ? "Paper Trading" : paper.state === "error" ? "离线" : "加载中"}</span>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <AccountMetric label="余额" value={paper.state === "ready" ? formatAmount(paper.data.balance) : "—"} hint="USDT" />
+            <AccountMetric label="收益率" value={paper.state === "ready" ? formatSignedPercent(paperReturn) : "—"} tone={paperReturnTone} hint="Total Return" />
+            <AccountMetric label="模式" value="Paper" hint="默认锁定" />
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [settings, setSettings] = useState<DashboardSettings>(loadSettings);
   const [showSettings, setShowSettings] = useState(false);
@@ -444,10 +530,6 @@ export default function App() {
   const healthText = health.state === "ready" ? `${health.data.status} · ${health.data.environment}` : health.state === "error" ? "离线" : "检测中";
   const connected = health.state === "ready";
   const alertCount = [health, candles, strategies, signals, risks, orders, fills, order, paperAccount, paperPositions, paperRisks].filter((item) => item.state === "error").length;
-  const liveReturnRate = liveAccount.state === "ready" ? Number(liveAccount.data.unrealized_return_rate) : 0;
-  const liveReturnText = liveAccount.state === "ready"
-    ? `${liveReturnRate >= 0 ? "+" : ""}${(liveReturnRate * 100).toFixed(2)}%`
-    : "—";
 
   const executeOrder = useCallback(async (request: PendingOrder) => {
     if (executionMode === "paper") {
@@ -557,22 +639,6 @@ export default function App() {
             <span className={`h-2 w-2 rounded-full ${connected ? "bg-emerald-400" : "bg-rose-400"}`} />
             {healthText}
           </span>
-          {paperAccount.state === "ready" ? (
-            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">
-              Paper · {Number(paperAccount.data.balance).toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT ·
-              收益 {Number(paperAccount.data.total_return_rate).toLocaleString("zh-CN", { style: "percent", maximumFractionDigits: 2 })}
-            </span>
-          ) : (
-            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Paper · {paperAccount.state === "error" ? "离线" : "加载中"}</span>
-          )}
-          {liveAccount.state === "ready" ? (
-            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">
-              Live · {Number(liveAccount.data.wallet_balance).toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT ·
-              收益 {liveReturnText}
-            </span>
-          ) : (
-            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Live · 未配置凭据</span>
-          )}
         </div>
         <div className="flex items-center gap-2">
           <button type="button" onClick={() => setShowAlerts((current) => !current)} className={`rounded-md px-2 py-1 text-xs ${alertCount ? "bg-amber-500/15 text-amber-300" : "bg-zinc-800 text-zinc-300"}`}>
@@ -592,6 +658,8 @@ export default function App() {
           </div>
         )}
       </header>
+
+      <AccountBar paper={paperAccount} live={liveAccount} />
 
       <main className="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_310px] gap-2 p-2">
         <Card title="市场">
