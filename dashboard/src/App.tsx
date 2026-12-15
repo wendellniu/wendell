@@ -10,6 +10,7 @@ import {
   type OrderAction,
   type OrderState,
 } from "./api";
+import { LIVE_MAX_NOTIONAL_USDT, resolveOrderQuantity, type TradingMode } from "./trading";
 
 type LoadState<T> =
   | { state: "loading" }
@@ -60,6 +61,10 @@ export default function App() {
   const [orderId, setOrderId] = useState("");
   const [orderQuantity, setOrderQuantity] = useState("0.001");
   const [orderPrice, setOrderPrice] = useState("");
+  const [orderMode, setOrderMode] = useState<TradingMode>("paper");
+  const [availableBalance, setAvailableBalance] = useState("");
+  const [leverage, setLeverage] = useState("1");
+  const [percentage, setPercentage] = useState(1);
   const [order, setOrder] = useState<LoadState<OrderState>>({ state: "empty" });
 
   useEffect(() => {
@@ -94,10 +99,51 @@ export default function App() {
     [],
   );
 
+  const latestPrice = orderPrice
+    ? Number(orderPrice)
+    : candles.state === "ready"
+      ? Number(candles.data.at(-1)?.close)
+      : Number.NaN;
+
+  const orderSizing = resolveOrderQuantity({
+    mode: orderMode,
+    availableBalance: Number(availableBalance),
+    leverage: Number(leverage),
+    price: latestPrice,
+    fraction: percentage,
+  });
+
+  const submitQuantity = orderMode === "paper"
+    ? orderQuantity
+    : orderSizing ? String(orderSizing.quantity) : "";
+
   const runOrder = useCallback(
     async (action: OrderAction) => {
       setOrder({ state: "loading" });
       try {
+        const quantity = action === "submit"
+          ? orderMode === "paper"
+            ? orderQuantity
+            : orderSizing ? String(orderSizing.quantity) : ""
+          : undefined;
+
+        if (action === "submit" && !quantity) {
+          throw new Error("实盘下单需要有效的可用余额、杠杆和价格");
+        }
+
+        if (
+          action === "submit" &&
+          orderMode === "live" &&
+          orderSizing &&
+          !window.confirm(
+            `${symbol}\n数量：${quantity}\n名义金额：${(orderSizing.notional ?? 0).toFixed(2)} USDT\n杠杆：${leverage}x` +
+              (orderSizing.truncated ? `\n已按 ${LIVE_MAX_NOTIONAL_USDT} USDT 名义上限截断` : ""),
+          )
+        ) {
+          setOrder({ state: "empty" });
+          return;
+        }
+
         const data =
           action === "submit"
             ? await submitOrder(savedBaseUrl, {
@@ -105,7 +151,7 @@ export default function App() {
                 symbol,
                 side: "buy",
                 order_type: orderPrice ? "limit" : "market",
-                quantity: orderQuantity,
+                quantity,
                 price: orderPrice ? orderPrice : undefined,
               })
             : action === "cancel"
@@ -119,7 +165,7 @@ export default function App() {
         });
       }
     },
-    [savedBaseUrl, symbol, orderQuantity, orderPrice, orderId],
+    [savedBaseUrl, symbol, orderMode, orderQuantity, orderSizing, orderPrice, orderId],
   );
 
   useEffect(() => {
@@ -229,13 +275,79 @@ export default function App() {
               {orderAction === "submit" ? (
                 <>
                   <label className="text-sm">
+                    <span className="mb-1 block">模式</span>
+                    <select
+                      className="w-full rounded-md border border-slate-300 px-3 py-2"
+                      value={orderMode}
+                      onChange={(event) => setOrderMode(event.target.value as TradingMode)}
+                    >
+                      <option value="paper">Paper</option>
+                      <option value="live">实盘</option>
+                    </select>
+                  </label>
+                  {orderMode === "live" && (
+                    <>
+                      <label className="text-sm">
+                        <span className="mb-1 block">可用余额</span>
+                        <input
+                          required
+                          inputMode="decimal"
+                          className="w-full rounded-md border border-slate-300 px-3 py-2"
+                          value={availableBalance}
+                          onChange={(event) => setAvailableBalance(event.target.value)}
+                        />
+                      </label>
+                      <label className="text-sm">
+                        <span className="mb-1 block">杠杆</span>
+                        <input
+                          required
+                          inputMode="decimal"
+                          className="w-full rounded-md border border-slate-300 px-3 py-2"
+                          value={leverage}
+                          onChange={(event) => setLeverage(event.target.value)}
+                        />
+                      </label>
+                      <div className="text-sm sm:col-span-2">
+                        <span className="mb-1 block">仓位比例</span>
+                        <div className="flex gap-2">
+                          {[0.1, 0.25, 0.5, 1].map((ratio) => (
+                            <button
+                              key={ratio}
+                              type="button"
+                              className={`rounded-md px-3 py-1.5 ${percentage === ratio ? "bg-slate-900 text-white" : "bg-slate-100"}`}
+                              onClick={() => setPercentage(ratio)}
+                            >
+                              {ratio * 100}%
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  )}
+                  <label className="text-sm">
                     <span className="mb-1 block">数量</span>
-                    <input required className="w-full rounded-md border border-slate-300 px-3 py-2" value={orderQuantity} onChange={(event) => setOrderQuantity(event.target.value)} />
+                    <input
+                      required
+                      className="w-full rounded-md border border-slate-300 px-3 py-2"
+                      value={submitQuantity}
+                      onChange={(event) => setOrderQuantity(event.target.value)}
+                      readOnly={orderMode === "live"}
+                    />
                   </label>
                   <label className="text-sm">
                     <span className="mb-1 block">限价（空为市价）</span>
                     <input className="w-full rounded-md border border-slate-300 px-3 py-2" value={orderPrice} onChange={(event) => setOrderPrice(event.target.value)} />
                   </label>
+                  {orderMode === "live" && orderSizing && (
+                    <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm sm:col-span-2">
+                      预估名义金额：{(orderSizing.notional ?? 0).toFixed(2)} USDT
+                      {orderSizing.truncated && (
+                        <span className="ml-2 font-medium text-amber-600">
+                          已按 {LIVE_MAX_NOTIONAL_USDT} USDT 名义上限截断
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </>
               ) : (
                 <label className="text-sm sm:col-span-2">
