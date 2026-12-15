@@ -78,6 +78,7 @@ class BinanceFuturesClient:
         self.rate_limiter = rate_limiter
         self._client = httpx.AsyncClient(timeout=timeout)
         self._symbol_cache: tuple[float, list[FutureContract]] | None = None
+        self._klines_cache: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
         self._failure_count = 0
         self._breaker_opened_at: float | None = None
         self.failure_threshold = failure_threshold
@@ -169,12 +170,17 @@ class BinanceFuturesClient:
         return contracts
 
     async def get_klines(self, symbol: str, interval: str = "15m", limit: int = 180) -> list[dict[str, Any]]:
+        cache_key = (symbol.upper(), interval, limit)
+        cached = self._klines_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < 5.0:
+            return cached[1]
+
         payload = await self._get("/fapi/v1/klines", {
             "symbol": symbol,
             "interval": interval,
             "limit": limit,
         })
-        return [
+        klines = [
             {
                 "symbol": symbol,
                 "interval": interval,
@@ -192,6 +198,10 @@ class BinanceFuturesClient:
             }
             for row in payload
         ]
+        self._klines_cache[cache_key] = (time.monotonic(), klines)
+        if len(self._klines_cache) > 100:
+            self._klines_cache.clear()
+        return klines
 
     async def get_market_snapshots(self, limit: int = 100) -> list[MarketSnapshot]:
         contracts = await self.get_usdt_contracts()
