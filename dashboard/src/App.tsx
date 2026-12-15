@@ -16,6 +16,7 @@ import {
   fetchPaperPositions,
   fetchPaperRiskEvents,
   fetchCredentialStatus,
+  fetchFuturesUniverse,
   saveEncryptedCredentials,
   fetchLLMProviders,
   fetchLLMConfig,
@@ -29,6 +30,7 @@ import {
   queryOrder,
   submitOrder,
   submitPaperOrder,
+  triggerAutoScan,
   type Candle,
   type Health,
   type OrderAction,
@@ -40,10 +42,12 @@ import {
   type PaperPosition,
   type PaperRiskEvent,
   type CredentialStatus,
+  type FutureContractSummary,
   type LLMConfigStatus,
   type LLMChatResponse,
   type LLMProviderTemplate,
   type LLMProviderType,
+  type AutoScanResponse,
   type RiskEvent,
   type Signal,
   type StrategyState,
@@ -263,6 +267,9 @@ export default function App() {
   const [llmChatError, setLLMChatError] = useState<string | null>(null);
   const [selectedCandleTime, setSelectedCandleTime] = useState<number | null>(null);
   const [showAlerts, setShowAlerts] = useState(false);
+  const [universe, setUniverse] = useState<LoadState<FutureContractSummary>>({ state: "loading" });
+  const [autoScan, setAutoScan] = useState<LoadState<AutoScanResponse>>({ state: "empty" });
+  const [autoScanLoading, setAutoScanLoading] = useState(false);
 
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -500,6 +507,17 @@ export default function App() {
 
   useEffect(() => {
     void (async () => {
+      setUniverse({ state: "loading" });
+      try {
+        setUniverse({ state: "ready", data: await fetchFuturesUniverse(settings.apiBaseUrl) });
+      } catch (error) {
+        setUniverse({ state: "error", message: errorMessage(error) });
+      }
+    })();
+  }, [settings.apiBaseUrl]);
+
+  useEffect(() => {
+    void (async () => {
       setLLMStatus({ state: "loading" });
       try {
         setLLMStatus({ state: "ready", data: await fetchLLMConfig(settings.apiBaseUrl) });
@@ -671,6 +689,22 @@ export default function App() {
       setLLMChatLoading(false);
     }
   }, [appendLog, llmMaxTokens, llmPrompt, llmTemperature, settings.apiBaseUrl]);
+
+  const runAutoScan = useCallback(async () => {
+    setAutoScanLoading(true);
+    setAutoScan({ state: "loading" });
+    try {
+      const result = await triggerAutoScan(settings.apiBaseUrl, 30, 3);
+      setAutoScan({ state: "ready", data: result });
+      appendLog(result.status === "ok" ? "info" : "error", `全市场扫描：${result.status}`);
+    } catch (error) {
+      const message = errorMessage(error);
+      setAutoScan({ state: "error", message });
+      appendLog("error", `全市场扫描失败：${message}`);
+    } finally {
+      setAutoScanLoading(false);
+    }
+  }, [appendLog, settings.apiBaseUrl]);
 
   return (
     <div className="flex h-screen min-w-[1180px] flex-col bg-zinc-950 text-zinc-100">
@@ -863,6 +897,34 @@ export default function App() {
               ) : paperRisks.state === "error" ? <p className="p-3 text-xs text-rose-300">{paperRisks.message}</p> : <LoadBlock state={paperRisks.state} empty={paperRisks.state === "empty" ? paperRisks.message : undefined} />)}
               {bottomTab === "llm" && (
                 <div className="grid h-full grid-cols-1 gap-2 p-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-zinc-400">
+                      {universe.state === "ready" ? `全市场 ${universe.data.count} 个 USDT 合约` : "全市场合约加载中"}
+                    </div>
+                    <button type="button" className="h-8 rounded bg-emerald-600 px-3 text-xs font-medium text-white disabled:opacity-50" disabled={autoScanLoading} onClick={() => void runAutoScan()}>
+                      {autoScanLoading ? "扫描中..." : "全市场扫描"}
+                    </button>
+                  </div>
+                  {autoScan.state === "ready" && (
+                    <div className="rounded border border-zinc-800 bg-zinc-950 p-2">
+                      <div className="text-zinc-500">
+                        扫描 {autoScan.data.scanned_symbols} · 候选 {autoScan.data.candidates.length} · 决策 {autoScan.data.decisions.length} · 执行 {autoScan.data.executions?.length ?? 0}
+                      </div>
+                      {autoScan.data.decisions.map((decision, index) => (
+                        <div key={`${decision.symbol}-${index}`} className="mt-2 border-t border-zinc-800 pt-2">
+                          <div className="flex justify-between text-zinc-500">
+                            <span>{decision.symbol} · {decision.action}</span>
+                            <span>置信度 {(decision.confidence * 100).toFixed(0)}%</span>
+                          </div>
+                          <p className="mt-1 text-zinc-300">{decision.reason}</p>
+                          <p className="mt-1 text-amber-300">失效：{decision.invalidation}</p>
+                          <p className="mt-1 text-zinc-500">建议 {decision.notional_usd} USD · {decision.leverage}x</p>
+                        </div>
+                      ))}
+                      {autoScan.data.status !== "ok" && <p className="mt-2 text-amber-300">{autoScan.data.message ?? autoScan.data.status}</p>}
+                    </div>
+                  )}
+                  {autoScan.state === "error" && <p className="text-rose-300">{autoScan.message}</p>}
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-zinc-400">
                       {llmStatus.state === "ready" && llmStatus.data.configured

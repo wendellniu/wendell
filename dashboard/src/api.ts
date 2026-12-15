@@ -461,3 +461,58 @@ export async function requestLLMChatCompletion(
     45000,
   );
 }
+
+export type FutureContractSummary = {
+  count: number;
+  symbols: string[];
+};
+
+export type MarketCandidate = {
+  symbol: string;
+  last_price: number;
+  quote_volume_24h: number;
+  price_change_percent: number;
+  funding_rate: number;
+  momentum_5m: number | null;
+  momentum_15m: number | null;
+  momentum_1h: number | null;
+  volatility_15m: number | null;
+  trend_up: boolean | null;
+  depth_bid_usd: number | null;
+  depth_ask_usd: number | null;
+  depth_imbalance: number | null;
+  anomaly: boolean;
+};
+
+export type LLMAutoDecision = {
+  symbol: string;
+  action: string;
+  notional_usd: number;
+  leverage: number;
+  confidence: number;
+  reason: string;
+  invalidation: string;
+};
+
+export type AutoScanResponse = {
+  scanned_symbols: number;
+  candidates: MarketCandidate[];
+  decisions: LLMAutoDecision[];
+  rejected: Array<Record<string, unknown>>;
+  executions: Array<{ decision_id: string; symbol: string; action: string; accepted: boolean; reason?: string }>;
+  status: string;
+  message: string | null;
+};
+
+export async function fetchFuturesUniverse(baseUrl: string) {
+  return requestJson<FutureContractSummary>(`${healthPath(baseUrl)}/api/v1/futures/universe`, {}, 1);
+}
+
+export async function triggerAutoScan(baseUrl: string, candidateLimit = 30, decisionLimit = 3) {
+  return requestJson<AutoScanResponse>(
+    `${healthPath(baseUrl)}/api/v1/auto/scan?candidate_limit=${candidateLimit}&decision_limit=${decisionLimit}`,
+    { method: "POST" },
+    0,
+    60000,
+  );
+}
