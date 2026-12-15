@@ -150,6 +150,8 @@ async function requestJson<T>(
       ? detail
       : typeof detail?.reason === "string"
         ? detail.reason
+        : Array.isArray(detail) && detail[0]?.msg
+          ? detail.map((item: { msg: string }) => item.msg).join("; ")
         : `HTTP ${response.status}`;
     throw new ApiError(message, response.status);
   }
