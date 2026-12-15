@@ -68,6 +68,15 @@ npm run build
 - `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles.
 - Interval values follow Binance formats such as `1m`, `1h`, and `1d`.
 
+## Unified configuration
+
+- `GET /api/v1/config` returns validated runtime configuration; `POST /api/v1/config` validates, persists, audits, and hot-reloads it.
+- Non-secret values are written atomically to `RUNTIME_CONFIG_PATH` (default: `data/runtime-config.json`).
+- Binance and LLM secrets are encrypted at rest with `CONFIG_MASTER_KEY_PATH`; API responses expose status and masks, never plaintext.
+- The Dashboard settings control panel groups connection, market, auto-trading, risk, credential/model, and advanced settings.
+- Safe defaults are Paper mode, Live disabled, auto-trading disabled, and Kill Switch off. Risk toggles require browser-side confirmation.
+- Run backend and frontend checks with `uv run pytest -q` and `cd dashboard && npm run build && npm test -- --run`.
+
 ## Extension conventions
 
 - Market data, strategy, execution, and risk integrations implement the abstract classes in `app/domain/interfaces.py`.

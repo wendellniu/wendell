@@ -17,11 +17,10 @@ import {
   fetchPaperRiskEvents,
   fetchCredentialStatus,
   fetchFuturesUniverse,
-  saveEncryptedCredentials,
+  fetchRuntimeConfig,
+  saveRuntimeConfig,
   fetchLLMProviders,
   fetchLLMConfig,
-  saveLLMConfig,
-  clearLLMConfig,
   requestLLMChatCompletion,
   LOCAL_LLM_PROVIDERS,
   fetchRiskEvents,
@@ -46,7 +45,6 @@ import {
   type LLMConfigStatus,
   type LLMChatResponse,
   type LLMProviderTemplate,
-  type LLMProviderType,
   type AutoScanResponse,
   type RiskEvent,
   type Signal,
@@ -58,9 +56,11 @@ import {
   normalizeBaseUrl,
   parseList,
   saveSettings,
+  validateSettings,
+  mapRuntimeConfig,
   type DashboardSettings,
 } from "./settings";
-import { LIVE_MAX_NOTIONAL_USDT, resolveOrderQuantity } from "./trading";
+import { resolveOrderQuantity } from "./trading";
 
 type LoadState<T> =
   | { state: "loading" }
@@ -123,6 +123,38 @@ function DataTable({ headings, children }: { headings: string[]; children: React
     </table>
   );
 }
+
+function SettingsSection({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) {
+  return (
+    <section className="relative overflow-hidden rounded-xl border border-cyan-400/20 bg-[#050a17]/80 p-4 shadow-[0_0_24px_rgba(34,211,238,0.08)]">
+      <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-cyan-400/80 to-transparent" />
+      <div className="mb-3">
+        <h3 className="text-sm font-semibold text-cyan-100">{title}</h3>
+        <p className="mt-0.5 text-[11px] text-cyan-300/60">{subtitle}</p>
+      </div>
+      <div className="grid gap-3 md:grid-cols-2">{children}</div>
+    </section>
+  );
+}
+
+function ConfigField({ label, hint, error, children, className = "" }: {
+  label: string;
+  hint?: string;
+  error?: string;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <label className={`block text-xs ${className}`}>
+      <span className="mb-1 block font-medium text-cyan-100/85">{label}</span>
+      {children}
+      {error ? <span className="mt-1 block text-[11px] text-rose-300">{error}</span> : hint ? <span className="mt-1 block text-[11px] text-zinc-500">{hint}</span> : null}
+    </label>
+  );
+}
+
+const inputClass = "h-9 w-full rounded-md border border-cyan-400/25 bg-black/60 px-2 text-xs text-cyan-50 outline-none transition focus:border-cyan-300 focus:shadow-[0_0_14px_rgba(34,211,238,0.18)]";
+const selectClass = `${inputClass} appearance-none`;
 
 function formatAmount(value: string | number) {
   const parsed = Number(value);
@@ -261,11 +293,7 @@ export default function App() {
   const [credentialStatus, setCredentialStatus] = useState<LoadState<CredentialStatus>>({ state: "empty" });
   const [llmStatus, setLLMStatus] = useState<LoadState<LLMConfigStatus>>({ state: "empty" });
   const [llmProviders, setLLMProviders] = useState<LLMProviderTemplate[]>([]);
-  const [llmProvider, setLLMProvider] = useState<LLMProviderType>("openai_compatible");
-  const [llmModel, setLLMModel] = useState("gpt-4.1-mini");
-  const [llmApiBaseUrl, setLLMApiBaseUrl] = useState("https://api.openai.com/v1");
   const [llmApiKey, setLLMApiKey] = useState("");
-  const [llmEnabled, setLLMEnabled] = useState(true);
   const [llmPrompt, setLLMPrompt] = useState("分析当前 BTCUSDT 短周期趋势，给出操作建议和风险提示。");
   const [llmTemperature, setLLMTemperature] = useState(0.2);
   const [llmMaxTokens, setLLMMaxTokens] = useState(1024);
@@ -277,6 +305,11 @@ export default function App() {
   const [universe, setUniverse] = useState<LoadState<FutureContractSummary>>({ state: "loading" });
   const [autoScan, setAutoScan] = useState<LoadState<AutoScanResponse>>({ state: "empty" });
   const [autoScanLoading, setAutoScanLoading] = useState(false);
+  const [settingsErrors, setSettingsErrors] = useState<Record<string, string>>({});
+  const [settingsSaved, setSettingsSaved] = useState<string | null>(null);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [pendingRiskSave, setPendingRiskSave] = useState<DashboardSettings | null>(null);
+  const [configReloadToken, setConfigReloadToken] = useState(0);
 
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -292,6 +325,27 @@ export default function App() {
   useEffect(() => {
     saveSettings(settings);
   }, [settings]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const remote = await fetchRuntimeConfig(settings.apiBaseUrl);
+        if (cancelled) return;
+        const next = mapRuntimeConfig(remote, settings);
+        setSettings(next);
+        setDraftSettings(next);
+        setSymbolsText(next.symbols.join(", "));
+        setIntervalsText(next.intervals.join(", "));
+        setSettingsSaved(remote.persisted ? "已读取后端持久化配置" : null);
+      } catch {
+        if (!cancelled) setSettingsSaved(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [configReloadToken, settings.apiBaseUrl]);
 
   useEffect(() => {
     if (!candlesReady || !chartContainerRef.current || chartRef.current) return;
@@ -576,6 +630,7 @@ export default function App() {
     leverage: 1,
     price: unitPrice,
     fraction: percentage,
+    maxNotionalUsd: settings.notionalCapUsd,
   });
   const displayQuantity = executionMode === "live"
     ? (orderSizing ? String(orderSizing.quantity) : "")
@@ -713,8 +768,128 @@ export default function App() {
     }
   }, [appendLog, settings.apiBaseUrl]);
 
+  const normalizeDraft = (source: DashboardSettings) => ({
+    ...source,
+    apiBaseUrl: normalizeBaseUrl(source.apiBaseUrl) || DEFAULT_SETTINGS.apiBaseUrl,
+    paperApiBaseUrl: normalizeBaseUrl(source.paperApiBaseUrl) || DEFAULT_SETTINGS.paperApiBaseUrl,
+    binanceBaseUrl: normalizeBaseUrl(source.binanceBaseUrl),
+    llmApiBaseUrl: normalizeBaseUrl(source.llmApiBaseUrl),
+    symbols: parseList(symbolsText),
+    intervals: parseList(intervalsText),
+    defaultSymbol: source.defaultSymbol.toUpperCase(),
+    symbolWhitelist: parseList(source.symbolWhitelist.join(", ")),
+    symbolBlacklist: parseList(source.symbolBlacklist.join(", ")),
+  });
+
+  const persistSettings = async (source: DashboardSettings) => {
+    setSettingsSaving(true);
+    setSettingsErrors({});
+    setSettingsSaved(null);
+    try {
+      const values = {
+        main_backend_api_base_url: source.apiBaseUrl,
+        paper_backend_api_base_url: source.paperApiBaseUrl,
+        exchange_adapter: source.exchangeAdapter,
+        trading_environment: source.tradingEnvironment,
+        binance_base_url: source.binanceBaseUrl,
+        service_refresh_interval_ms: source.serviceRefreshIntervalMs,
+        symbols: source.symbols,
+        intervals: source.intervals,
+        default_symbol: source.defaultSymbol,
+        candle_default_interval: source.defaultInterval,
+        candle_limit: source.candleLimit,
+        default_quantity: source.defaultQuantity,
+        paper_initial_balance: source.paperBalance,
+        service_refresh_interval_seconds: Math.round(source.refreshIntervalMs / 1000),
+        refresh_interval_ms: source.refreshIntervalMs,
+        rate_limit_per_minute: source.rateLimitPerMinute,
+        request_coalescing_enabled: source.requestCoalescingEnabled,
+        backoff_strategy: source.backoffStrategy,
+        base_backoff_ms: source.baseBackoffMs,
+        max_backoff_ms: source.maxBackoffMs,
+        execution_mode: source.executionMode,
+        live_trading_enabled: source.liveTradingEnabled,
+        live_auto_trading_enabled: source.liveAutoTradingEnabled,
+        auto_trading_enabled: source.autoTradingEnabled,
+        auto_scan_enabled: source.autoScanEnabled,
+        full_market_scan_enabled: source.fullMarketScanEnabled,
+        candidate_pool_size: source.candidatePoolSize,
+        auto_scan_interval_seconds: source.autoScanIntervalSeconds,
+        llm_decision_interval_seconds: source.llmDecisionIntervalSeconds,
+        max_auto_notional_usd: source.notionalCapUsd,
+        max_auto_positions: source.maxOpenPositions,
+        max_auto_leverage: source.maxAutoLeverage,
+        stop_loss_percent: source.stopLossPercent,
+        take_profit_percent: source.takeProfitPercent,
+        partial_close_percent: source.partialClosePercent,
+        daily_loss_limit_usd: source.dailyLossLimitUsd,
+        min_liquidation_distance_percent: source.minLiquidationDistancePercent,
+        symbol_whitelist: source.symbolWhitelist,
+        symbol_blacklist: source.symbolBlacklist,
+        kill_switch_enabled: source.killSwitchEnabled,
+        llm_provider: source.llmProvider,
+        llm_model: source.llmModel,
+        llm_api_base_url: source.llmApiBaseUrl,
+        llm_enabled: source.llmEnabled,
+        llm_timeout_ms: source.llmTimeoutMs,
+        llm_temperature: source.llmTemperature,
+        llm_max_tokens: source.llmMaxTokens,
+        llm_reasoning_max_tokens: source.llmReasoningMaxTokens,
+        llm_response_parse_strategy: source.llmResponseParseStrategy,
+        llm_auto_prompt_template: source.llmAutoPromptTemplate,
+      };
+      const binanceCredentials = apiKey.trim() && apiSecret.trim()
+        ? { api_key: apiKey.trim(), api_secret: apiSecret.trim() }
+        : undefined;
+      const llmApiKeySecret = llmApiKey.trim() || undefined;
+      const response = await saveRuntimeConfig(source.apiBaseUrl, values, {
+        binanceCredentials,
+        llmApiKey: llmApiKeySecret,
+      });
+      setSettings(source);
+      setDraftSettings(source);
+      setSymbolsText(source.symbols.join(", "));
+      setIntervalsText(source.intervals.join(", "));
+      setExecutionMode(source.executionMode);
+      setSettingsSaved(response.persisted ? "已落盘 · 配置已热生效" : "已保存 · 配置已热生效");
+      setApiKey("");
+      setApiSecret("");
+      setLLMApiKey("");
+      setConfigReloadToken((current) => current + 1);
+      appendLog("info", `配置已保存并落盘：主 API ${source.apiBaseUrl} · Paper API ${source.paperApiBaseUrl}`);
+    } catch (error) {
+      setSettingsSaved(null);
+      appendLog("error", `配置保存失败：${errorMessage(error)}`);
+      setSettingsErrors({ save: errorMessage(error) });
+    } finally {
+      setSettingsSaving(false);
+      setPendingRiskSave(null);
+    }
+  };
+
+  const submitSettings = (source: DashboardSettings) => {
+    const normalized = normalizeDraft(source);
+    const errors = validateSettings(normalized);
+    if (Object.keys(errors).length) {
+      setSettingsErrors(errors);
+      setSettingsSaved(null);
+      return;
+    }
+    const risky = normalized.executionMode === "live"
+      || normalized.liveTradingEnabled
+      || normalized.liveAutoTradingEnabled
+      || normalized.autoTradingEnabled
+      || normalized.killSwitchEnabled;
+    if (risky) {
+      setPendingRiskSave(normalized);
+      return;
+    }
+    void persistSettings(normalized);
+  };
+
+
   return (
-    <div className="flex h-screen min-w-[1180px] flex-col bg-zinc-950 text-zinc-100">
+    <div className="tech-shell relative flex h-screen min-w-[1180px] flex-col bg-[#010409] text-zinc-100">
       <header className="relative flex h-14 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-4">
         <div className="flex items-center gap-4">
           <span className="text-lg font-semibold tracking-wide">QUANT TERMINAL</span>
@@ -1035,7 +1210,7 @@ export default function App() {
               <p className="col-span-2 text-xs text-zinc-400">
                 预估名义金额：<span className="text-zinc-200">{displayEstimate.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT</span>
                 {executionMode === "live" && orderSizing?.truncated && (
-                  <span className="ml-2 text-amber-400">已按 {LIVE_MAX_NOTIONAL_USDT} USDT 名义上限截断</span>
+                  <span className="ml-2 text-amber-400">已按 {settings.notionalCapUsd} USDT 名义上限截断</span>
                 )}
               </p>
               <button type="button" className={`col-span-2 h-9 rounded text-sm font-semibold ${side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} onClick={() => setPendingOrder({ side, type: orderType, quantity: displayQuantity, price })}>确认 {executionMode === "paper" ? "Paper" : "实盘"} {side === "buy" ? "买入" : "卖出"}</button>
@@ -1105,209 +1280,265 @@ export default function App() {
       )}
 
       {showSettings && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true">
-          <div className="max-h-[90vh] w-[720px] overflow-auto rounded-lg border border-zinc-700 bg-zinc-900 p-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold">前端配置</h2>
-              <button type="button" className="rounded bg-zinc-800 px-2 py-1 text-xs" onClick={() => setShowSettings(false)}>关闭</button>
-            </div>
-            <div className="mt-4 grid grid-cols-2 gap-3 text-xs">
-              <label className="col-span-2 text-zinc-400">
-                <span className="mb-1 block">主后端 API</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.apiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, apiBaseUrl: event.target.value })} />
-              </label>
-              <label className="col-span-2 text-zinc-400">
-                <span className="mb-1 block">Paper 后端 API</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.paperApiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, paperApiBaseUrl: event.target.value })} />
-              </label>
-              <label className="col-span-2 text-zinc-400">
-                <span className="mb-1 block">交易对列表（逗号分隔）</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={symbolsText} onChange={(event) => setSymbolsText(event.target.value)} />
-              </label>
-              <label className="col-span-2 text-zinc-400">
-                <span className="mb-1 block">K 线周期列表（逗号分隔）</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={intervalsText} onChange={(event) => setIntervalsText(event.target.value)} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">默认交易对</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultSymbol} onChange={(event) => setDraftSettings({ ...draftSettings, defaultSymbol: event.target.value })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">默认周期</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultInterval} onChange={(event) => setDraftSettings({ ...draftSettings, defaultInterval: event.target.value })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">默认数量</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultQuantity} onChange={(event) => setDraftSettings({ ...draftSettings, defaultQuantity: event.target.value })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">Paper 资金</span>
-                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.paperBalance} onChange={(event) => setDraftSettings({ ...draftSettings, paperBalance: Number(event.target.value) })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">交易所</span>
-                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.exchange} onChange={(event) => setDraftSettings({ ...draftSettings, exchange: event.target.value })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">K 线数量</span>
-                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.candleLimit} onChange={(event) => setDraftSettings({ ...draftSettings, candleLimit: Number(event.target.value) })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">刷新间隔（ms，0 关闭）</span>
-                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.refreshIntervalMs} onChange={(event) => setDraftSettings({ ...draftSettings, refreshIntervalMs: Number(event.target.value) })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">单笔名义上限（USD）</span>
-                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.notionalCapUsd} onChange={(event) => setDraftSettings({ ...draftSettings, notionalCapUsd: Number(event.target.value) })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">最大同时仓位</span>
-                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.maxOpenPositions} onChange={(event) => setDraftSettings({ ...draftSettings, maxOpenPositions: Number(event.target.value) })} />
-              </label>
-              <label className="text-zinc-400">
-                <span className="mb-1 block">频率限制（次 / 分钟）</span>
-                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.rateLimitPerMinute} onChange={(event) => setDraftSettings({ ...draftSettings, rateLimitPerMinute: Number(event.target.value) })} />
-              </label>
-              <div className="col-span-2 mt-2 rounded border border-zinc-800 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-zinc-200">实盘凭据（加密传输）</span>
-                  {credentialStatus.state === "ready" && (
-                    <span className={credentialStatus.data.configured ? "text-emerald-400" : "text-zinc-400"}>
-                      {credentialStatus.data.configured
-                        ? credentialStatus.data.persisted
-                          ? "已配置 · 已落盘"
-                          : "已配置"
-                        : "未配置"}
-                    </span>
-                  )}
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-4" role="dialog" aria-modal="true">
+          <div className="max-h-[92vh] w-full max-w-6xl overflow-hidden rounded-2xl border border-cyan-400/30 bg-[#020617]/95 shadow-[0_0_50px_rgba(34,211,238,0.16)]">
+            <div className="relative overflow-hidden border-b border-cyan-400/20 px-5 py-4">
+              <div className="absolute inset-0 opacity-30 tech-grid" />
+              <div className="relative flex items-center justify-between">
+                <div>
+                  <p className="text-[11px] tracking-[0.3em] text-cyan-300/70">SYSTEM CONTROL</p>
+                  <h2 className="mt-1 text-lg font-semibold text-cyan-50">全维度配置矩阵</h2>
                 </div>
-                <div className="mt-2 grid grid-cols-2 gap-2">
-                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" name="binance-api-key" placeholder="API Key" autoComplete="off" spellCheck={false} value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
-                  <input className="h-8 rounded border border-zinc-700 bg-zinc-950 px-2" name="binance-api-secret" placeholder="API Secret" type="password" autoComplete="new-password" spellCheck={false} value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} />
+                <div className="flex items-center gap-2">
+                  {settingsSaved && <span className="rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3 py-1 text-xs text-emerald-300">{settingsSaved}</span>}
+                  <button type="button" className="rounded-md border border-cyan-400/25 bg-black/60 px-3 py-1.5 text-xs text-cyan-200 hover:border-cyan-300" onClick={() => setShowSettings(false)}>关闭</button>
                 </div>
-                {apiKey.length > 0 || apiSecret.length > 0 ? (
-                  <p className="mt-1 text-[11px] text-zinc-500">
-                    输入长度：Key {apiKey.trim().length} / Secret {apiSecret.trim().length}（最低 32）
-                  </p>
-                ) : null}
-                <button type="button" className="mt-2 h-8 rounded bg-zinc-800 px-3" disabled={apiKey.trim().length < 32 || apiSecret.trim().length < 32} onClick={() => {
-                  void (async () => {
-                    try {
-                      const status = await saveEncryptedCredentials(settings.apiBaseUrl, apiKey, apiSecret);
-                      setCredentialStatus({ state: "ready", data: status });
-                      setApiKey("");
-                      setApiSecret("");
-                      appendLog("info", status.persisted ? "实盘凭据已加密落盘" : "实盘凭据已加密保存");
-                    } catch (error) {
-                      appendLog("error", `凭据保存失败：${errorMessage(error)}`);
-                      setCredentialStatus({ state: "error", message: errorMessage(error) });
-                    }
-                  })();
-                }}>加密保存</button>
               </div>
-              <div className="col-span-2 mt-2 rounded border border-zinc-800 p-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-zinc-200">LLM Provider（密钥加密传输）</span>
-                  {llmStatus.state === "ready" && (
-                    <span className={llmStatus.data.configured ? "text-emerald-400" : "text-zinc-400"}>
-                      {llmStatus.data.configured
-                        ? `${llmStatus.data.enabled ? "已启用" : "已配置"}${llmStatus.data.persisted ? " · 已落盘" : ""}`
-                        : "未配置"}
-                    </span>
-                  )}
-                </div>
-                {llmStatus.state === "ready" && llmStatus.data.configured && (
-                  <p className="mt-1 text-xs text-zinc-500">
-                    {llmStatus.data.provider} · {llmStatus.data.model} · {llmStatus.data.api_base_url} · {llmStatus.data.enabled ? "已启用" : "未启用"}
-                  </p>
-                )}
-                <div className="mt-2 grid grid-cols-2 gap-2">
-                  <label className="text-zinc-400">
-                    <span className="mb-1 block">Provider</span>
-                    <select className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmProvider} onChange={(event) => {
+            </div>
+
+            <div className="max-h-[68vh] overflow-auto p-4">
+              <div className="space-y-4">
+                <SettingsSection title="连接与运行" subtitle="API、交易所与运行节奏 · 保存后热生效">
+                  <ConfigField label="主后端 API" hint="相对路径或 http(s) URL" error={settingsErrors.apiBaseUrl}>
+                    <input className={inputClass} value={draftSettings.apiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, apiBaseUrl: event.target.value })} />
+                  </ConfigField>
+                  <ConfigField label="Paper 后端 API" hint="独立服务地址" error={settingsErrors.paperApiBaseUrl}>
+                    <input className={inputClass} value={draftSettings.paperApiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, paperApiBaseUrl: event.target.value })} />
+                  </ConfigField>
+                  <ConfigField label="交易所适配器" hint="当前仅启用 Binance Futures">
+                    <select className={selectClass} value={draftSettings.exchangeAdapter} onChange={(event) => setDraftSettings({ ...draftSettings, exchangeAdapter: event.target.value })}>
+                      <option value="binance_futures">Binance Futures</option>
+                    </select>
+                  </ConfigField>
+                  <ConfigField label="交易环境" hint="测试环境可先验证权限">
+                    <select className={selectClass} value={draftSettings.tradingEnvironment} onChange={(event) => setDraftSettings({ ...draftSettings, tradingEnvironment: event.target.value as DashboardSettings["tradingEnvironment"] })}>
+                      <option value="mainnet">Mainnet</option>
+                      <option value="testnet">Testnet</option>
+                    </select>
+                  </ConfigField>
+                  <ConfigField label="交易所 API 地址" error={settingsErrors.binanceBaseUrl}>
+                    <input className={inputClass} value={draftSettings.binanceBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, binanceBaseUrl: event.target.value })} />
+                  </ConfigField>
+                  <ConfigField label="服务刷新间隔（ms）" error={settingsErrors.refreshIntervalMs} hint="500–300000">
+                    <input type="number" className={inputClass} value={draftSettings.serviceRefreshIntervalMs} onChange={(event) => setDraftSettings({ ...draftSettings, serviceRefreshIntervalMs: Number(event.target.value), refreshIntervalMs: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="交易对列表" hint="逗号或换行分隔" error={settingsErrors.symbols} className="md:col-span-2">
+                    <input className={inputClass} value={symbolsText} onChange={(event) => setSymbolsText(event.target.value)} />
+                  </ConfigField>
+                  <ConfigField label="周期列表" hint="1m / 5m / 15m / 1h..." error={settingsErrors.intervals} className="md:col-span-2">
+                    <input className={inputClass} value={intervalsText} onChange={(event) => setIntervalsText(event.target.value)} />
+                  </ConfigField>
+                  <ConfigField label="默认交易对" error={settingsErrors.defaultSymbol}>
+                    <input className={inputClass} value={draftSettings.defaultSymbol} onChange={(event) => setDraftSettings({ ...draftSettings, defaultSymbol: event.target.value.toUpperCase() })} />
+                  </ConfigField>
+                  <ConfigField label="K 线默认周期" error={settingsErrors.defaultInterval}>
+                    <select className={selectClass} value={draftSettings.defaultInterval} onChange={(event) => setDraftSettings({ ...draftSettings, defaultInterval: event.target.value })}>
+                      {draftSettings.intervals.map((item) => <option key={item} value={item}>{item}</option>)}
+                    </select>
+                  </ConfigField>
+                  <ConfigField label="K 线数量" hint="10–500" error={settingsErrors.candleLimit}>
+                    <input type="number" className={inputClass} value={draftSettings.candleLimit} onChange={(event) => setDraftSettings({ ...draftSettings, candleLimit: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="限频（次/分钟）" hint="合规限频，不规避风控" error={settingsErrors.rateLimitPerMinute}>
+                    <input type="number" className={inputClass} value={draftSettings.rateLimitPerMinute} onChange={(event) => setDraftSettings({ ...draftSettings, rateLimitPerMinute: Number(event.target.value) })} />
+                  </ConfigField>
+                </SettingsSection>
+
+                <SettingsSection title="自动交易" subtitle="执行模式、扫描与 LLM 决策 · 安全默认关闭">
+                  <ConfigField label="执行模式" hint="Paper 默认；Live 需二次确认" error={settingsErrors.executionMode}>
+                    <select className={selectClass} value={draftSettings.executionMode} onChange={(event) => setDraftSettings({ ...draftSettings, executionMode: event.target.value as DashboardSettings["executionMode"] })}>
+                      <option value="paper">Paper</option>
+                      <option value="live">Live</option>
+                    </select>
+                  </ConfigField>
+                  <ConfigField label="实盘显式开启" hint="必须为 Live 模式二次确认">
+                    <button type="button" className={`h-9 w-full rounded-md border px-2 text-xs ${draftSettings.liveTradingEnabled ? "border-rose-400/50 bg-rose-500/15 text-rose-200" : "border-zinc-700 bg-black/60 text-zinc-400"}`} onClick={() => setDraftSettings({ ...draftSettings, liveTradingEnabled: !draftSettings.liveTradingEnabled, executionMode: !draftSettings.liveTradingEnabled ? "live" : "paper" })}>
+                      {draftSettings.liveTradingEnabled ? "LIVE ENABLED" : "LIVE DISABLED"}
+                    </button>
+                  </ConfigField>
+                  <ConfigField label="自动交易总开关" hint="关闭时后台不会自动下单" error={settingsErrors.autoTradingEnabled}>
+                    <button type="button" className={`h-9 w-full rounded-md border px-2 text-xs ${draftSettings.autoTradingEnabled ? "border-cyan-300/60 bg-cyan-400/15 text-cyan-100" : "border-zinc-700 bg-black/60 text-zinc-400"}`} onClick={() => setDraftSettings({ ...draftSettings, autoTradingEnabled: !draftSettings.autoTradingEnabled })}>
+                      {draftSettings.autoTradingEnabled ? "ON" : "OFF"}
+                    </button>
+                  </ConfigField>
+                  <ConfigField label="自动扫描开关" hint="控制市场候选刷新">
+                    <button type="button" className={`h-9 w-full rounded-md border px-2 text-xs ${draftSettings.autoScanEnabled ? "border-cyan-300/60 bg-cyan-400/15 text-cyan-100" : "border-zinc-700 bg-black/60 text-zinc-400"}`} onClick={() => setDraftSettings({ ...draftSettings, autoScanEnabled: !draftSettings.autoScanEnabled })}>
+                      {draftSettings.autoScanEnabled ? "ON" : "OFF"}
+                    </button>
+                  </ConfigField>
+                  <ConfigField label="全市场扫描" hint="动态发现 USDT 合约">
+                    <button type="button" className={`h-9 w-full rounded-md border px-2 text-xs ${draftSettings.fullMarketScanEnabled ? "border-cyan-300/60 bg-cyan-400/15 text-cyan-100" : "border-zinc-700 bg-black/60 text-zinc-400"}`} onClick={() => setDraftSettings({ ...draftSettings, fullMarketScanEnabled: !draftSettings.fullMarketScanEnabled })}>
+                      {draftSettings.fullMarketScanEnabled ? "ALL MARKET" : "LIMITED"}
+                    </button>
+                  </ConfigField>
+                  <ConfigField label="候选池大小" hint="1–200" error={settingsErrors.candidatePoolSize}>
+                    <input type="number" className={inputClass} value={draftSettings.candidatePoolSize} onChange={(event) => setDraftSettings({ ...draftSettings, candidatePoolSize: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="扫描间隔（秒）" hint="10–86400" error={settingsErrors.autoScanIntervalSeconds}>
+                    <input type="number" className={inputClass} value={draftSettings.autoScanIntervalSeconds} onChange={(event) => setDraftSettings({ ...draftSettings, autoScanIntervalSeconds: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="LLM 决策间隔（秒）" hint="5–86400" error={settingsErrors.llmDecisionIntervalSeconds}>
+                    <input type="number" className={inputClass} value={draftSettings.llmDecisionIntervalSeconds} onChange={(event) => setDraftSettings({ ...draftSettings, llmDecisionIntervalSeconds: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="Live 自动交易" hint="默认禁用，需双重开启" error={settingsErrors.liveAutoTradingEnabled}>
+                    <button type="button" className={`h-9 w-full rounded-md border px-2 text-xs ${draftSettings.liveAutoTradingEnabled ? "border-rose-400/50 bg-rose-500/15 text-rose-200" : "border-zinc-700 bg-black/60 text-zinc-400"}`} onClick={() => setDraftSettings({ ...draftSettings, liveAutoTradingEnabled: !draftSettings.liveAutoTradingEnabled, liveTradingEnabled: !draftSettings.liveAutoTradingEnabled ? true : draftSettings.liveTradingEnabled })}>
+                      {draftSettings.liveAutoTradingEnabled ? "ARMED" : "SAFE"}
+                    </button>
+                  </ConfigField>
+                  <ConfigField label="紧急 Kill Switch" hint="开启后阻断自动交易">
+                    <button type="button" className={`h-9 w-full rounded-md border px-2 text-xs ${draftSettings.killSwitchEnabled ? "border-rose-400/60 bg-rose-500/20 text-rose-200" : "border-zinc-700 bg-black/60 text-zinc-400"}`} onClick={() => setDraftSettings({ ...draftSettings, killSwitchEnabled: !draftSettings.killSwitchEnabled })}>
+                      {draftSettings.killSwitchEnabled ? "TRADING BLOCKED" : "STANDBY"}
+                    </button>
+                  </ConfigField>
+                </SettingsSection>
+
+                <SettingsSection title="风控矩阵" subtitle="名义、杠杆、回撤与清单硬约束">
+                  <ConfigField label="单笔名义上限（USD）" hint="默认 50" error={settingsErrors.notionalCapUsd}>
+                    <input type="number" className={inputClass} value={draftSettings.notionalCapUsd} onChange={(event) => setDraftSettings({ ...draftSettings, notionalCapUsd: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="最大自动持仓" hint="默认 2" error={settingsErrors.maxOpenPositions}>
+                    <input type="number" className={inputClass} value={draftSettings.maxOpenPositions} onChange={(event) => setDraftSettings({ ...draftSettings, maxOpenPositions: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="杠杆上限" hint="1–25x" error={settingsErrors.maxAutoLeverage}>
+                    <input type="number" className={inputClass} value={draftSettings.maxAutoLeverage} onChange={(event) => setDraftSettings({ ...draftSettings, maxAutoLeverage: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="止损比例（%）" error={settingsErrors.stopLossPercent}>
+                    <input type="number" step="0.1" className={inputClass} value={draftSettings.stopLossPercent} onChange={(event) => setDraftSettings({ ...draftSettings, stopLossPercent: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="止盈比例（%）" error={settingsErrors.takeProfitPercent}>
+                    <input type="number" step="0.1" className={inputClass} value={draftSettings.takeProfitPercent} onChange={(event) => setDraftSettings({ ...draftSettings, takeProfitPercent: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="部分平仓比例（%）" error={settingsErrors.partialClosePercent}>
+                    <input type="number" step="1" className={inputClass} value={draftSettings.partialClosePercent} onChange={(event) => setDraftSettings({ ...draftSettings, partialClosePercent: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="每日亏损上限（USD）" error={settingsErrors.dailyLossLimitUsd}>
+                    <input type="number" className={inputClass} value={draftSettings.dailyLossLimitUsd} onChange={(event) => setDraftSettings({ ...draftSettings, dailyLossLimitUsd: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="最小风险距离（%）" error={settingsErrors.minLiquidationDistancePercent}>
+                    <input type="number" step="0.1" className={inputClass} value={draftSettings.minLiquidationDistancePercent} onChange={(event) => setDraftSettings({ ...draftSettings, minLiquidationDistancePercent: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="白名单" hint="逗号分隔；留空表示不限制">
+                    <input className={inputClass} value={draftSettings.symbolWhitelist.join(", ")} onChange={(event) => setDraftSettings({ ...draftSettings, symbolWhitelist: event.target.value.split(/[\n,]/).map((item) => item.trim().toUpperCase()).filter(Boolean) })} />
+                  </ConfigField>
+                  <ConfigField label="黑名单" hint="逗号分隔；优先于白名单">
+                    <input className={inputClass} value={draftSettings.symbolBlacklist.join(", ")} onChange={(event) => setDraftSettings({ ...draftSettings, symbolBlacklist: event.target.value.split(/[\n,]/).map((item) => item.trim().toUpperCase()).filter(Boolean) })} />
+                  </ConfigField>
+                </SettingsSection>
+
+                <SettingsSection title="凭据与模型" subtitle="敏感字段加密落盘，保存后不回显明文">
+                  <ConfigField label="Binance API Key" hint={`状态：${credentialStatus.state === "ready" && credentialStatus.data.configured ? credentialStatus.data.persisted ? "已配置 · 已落盘" : "已配置" : "未配置"}`}>
+                    <input className={inputClass} name="binance-api-key" autoComplete="off" spellCheck={false} placeholder="••••" value={apiKey} onChange={(event) => setApiKey(event.target.value)} />
+                  </ConfigField>
+                  <ConfigField label="Binance API Secret" hint="输入后仅加密传输">
+                    <input className={inputClass} name="binance-api-secret" type="password" autoComplete="new-password" placeholder="••••" value={apiSecret} onChange={(event) => setApiSecret(event.target.value)} />
+                  </ConfigField>
+                  <ConfigField label="LLM Provider">
+                    <select className={selectClass} value={draftSettings.llmProvider} onChange={(event) => {
                       const selected = llmProviders.find((item) => item.id === event.target.value);
-                      if (!selected) return;
-                      setLLMProvider(selected.id);
-                      setLLMModel(selected.default_model);
-                      setLLMApiBaseUrl(selected.default_api_base_url);
+                      setDraftSettings({ ...draftSettings, llmProvider: event.target.value as DashboardSettings["llmProvider"], llmModel: selected?.default_model ?? draftSettings.llmModel, llmApiBaseUrl: selected?.default_api_base_url ?? draftSettings.llmApiBaseUrl });
                     }}>
                       {llmProviders.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
                     </select>
-                  </label>
-                  <label className="text-zinc-400">
-                    <span className="mb-1 block">模型</span>
-                    <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmModel} onChange={(event) => setLLMModel(event.target.value)} />
-                  </label>
-                  <label className="col-span-2 text-zinc-400">
-                    <span className="mb-1 block">API 地址</span>
-                    <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={llmApiBaseUrl} onChange={(event) => setLLMApiBaseUrl(event.target.value)} />
-                  </label>
-                  <label className="col-span-2 text-zinc-400">
-                    <span className="mb-1 block">API Key（保存后清空且不再返回）</span>
-                    <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" type="password" value={llmApiKey} onChange={(event) => setLLMApiKey(event.target.value)} />
-                  </label>
-                </div>
-                <div className="mt-2 flex items-center justify-between">
-                  <label className="flex items-center gap-2 text-zinc-300">
-                    <input type="checkbox" checked={llmEnabled} onChange={(event) => setLLMEnabled(event.target.checked)} />
-                    启用 LLM 决策链
-                  </label>
-                  <div className="flex gap-2">
-                    <button type="button" className="h-8 rounded bg-zinc-800 px-3 disabled:opacity-40" disabled={llmStatus.state !== "ready" || !llmStatus.data.configured} onClick={() => {
-                      void (async () => {
-                        try {
-                          await clearLLMConfig(settings.apiBaseUrl);
-                          setLLMStatus({ state: "ready", data: await fetchLLMConfig(settings.apiBaseUrl) });
-                          appendLog("info", "LLM 配置已清除");
-                        } catch (error) {
-                          appendLog("error", `LLM 配置清除失败：${errorMessage(error)}`);
-                        }
-                      })();
-                    }}>清除</button>
-                    <button type="button" className="h-8 rounded bg-zinc-800 px-3 disabled:opacity-40" disabled={!llmModel || !llmApiBaseUrl || (!llmApiKey && llmStatus.state !== "ready")} onClick={() => {
-                      void (async () => {
-                        try {
-                          const status = await saveLLMConfig(settings.apiBaseUrl, {
-                            provider: llmProvider,
-                            model: llmModel,
-                            api_base_url: llmApiBaseUrl,
-                            enabled: llmEnabled,
-                            api_key: llmApiKey || undefined,
-                          });
-                          setLLMStatus({ state: "ready", data: status });
-                          setLLMApiKey("");
-                          appendLog("info", "LLM 配置已加密保存");
-                        } catch (error) {
-                          appendLog("error", `LLM 配置保存失败：${errorMessage(error)}`);
-                        }
-                      })();
-                    }}>加密保存</button>
+                  </ConfigField>
+                  <ConfigField label="API Key" hint={`状态：${llmStatus.state === "ready" && llmStatus.data.configured ? "已配置" : "未配置"}`}>
+                    <input className={inputClass} type="password" placeholder="••••" value={llmApiKey} onChange={(event) => setLLMApiKey(event.target.value)} />
+                  </ConfigField>
+                  <ConfigField label="模型" error={settingsErrors.llmModel}>
+                    <input className={inputClass} value={draftSettings.llmModel} onChange={(event) => setDraftSettings({ ...draftSettings, llmModel: event.target.value })} />
+                  </ConfigField>
+                  <ConfigField label="API 地址" error={settingsErrors.llmApiBaseUrl}>
+                    <input className={inputClass} value={draftSettings.llmApiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, llmApiBaseUrl: event.target.value })} />
+                  </ConfigField>
+                  <ConfigField label="启用模型" hint="禁用后自动决策暂停">
+                    <button type="button" className={`h-9 w-full rounded-md border px-2 text-xs ${draftSettings.llmEnabled ? "border-emerald-400/50 bg-emerald-400/10 text-emerald-200" : "border-zinc-700 bg-black/60 text-zinc-400"}`} onClick={() => setDraftSettings({ ...draftSettings, llmEnabled: !draftSettings.llmEnabled })}>
+                      {draftSettings.llmEnabled ? "ENABLED" : "DISABLED"}
+                    </button>
+                  </ConfigField>
+                  <ConfigField label="超时（ms）" hint="1000–120000" error={settingsErrors.llmTimeoutMs}>
+                    <input type="number" className={inputClass} value={draftSettings.llmTimeoutMs} onChange={(event) => setDraftSettings({ ...draftSettings, llmTimeoutMs: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="Temperature" hint="0–2" error={settingsErrors.llmTemperature}>
+                    <input type="number" step="0.1" className={inputClass} value={draftSettings.llmTemperature} onChange={(event) => setDraftSettings({ ...draftSettings, llmTemperature: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="Max Tokens" hint="1–128000" error={settingsErrors.llmMaxTokens}>
+                    <input type="number" className={inputClass} value={draftSettings.llmMaxTokens} onChange={(event) => setDraftSettings({ ...draftSettings, llmMaxTokens: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="Reasoning Max Tokens" hint="推理预算">
+                    <input type="number" className={inputClass} value={draftSettings.llmReasoningMaxTokens} onChange={(event) => setDraftSettings({ ...draftSettings, llmReasoningMaxTokens: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="响应解析策略">
+                    <select className={selectClass} value={draftSettings.llmResponseParseStrategy} onChange={(event) => setDraftSettings({ ...draftSettings, llmResponseParseStrategy: event.target.value as DashboardSettings["llmResponseParseStrategy"] })}>
+                      <option value="json_extract">JSON Extract</option>
+                      <option value="strict_json">Strict JSON</option>
+                      <option value="reasoning_content">Reasoning Decision</option>
+                    </select>
+                  </ConfigField>
+                  <ConfigField label="自动决策 Prompt 模板" className="md:col-span-2">
+                    <textarea className={`${inputClass} h-24 py-2`} value={draftSettings.llmAutoPromptTemplate} onChange={(event) => setDraftSettings({ ...draftSettings, llmAutoPromptTemplate: event.target.value })} />
+                  </ConfigField>
+                </SettingsSection>
+
+                <SettingsSection title="高级网络" subtitle="请求合并与退避策略">
+                  <ConfigField label="请求合并" hint="减少重复请求">
+                    <button type="button" className={`h-9 w-full rounded-md border px-2 text-xs ${draftSettings.requestCoalescingEnabled ? "border-cyan-300/60 bg-cyan-400/15 text-cyan-100" : "border-zinc-700 bg-black/60 text-zinc-400"}`} onClick={() => setDraftSettings({ ...draftSettings, requestCoalescingEnabled: !draftSettings.requestCoalescingEnabled })}>
+                      {draftSettings.requestCoalescingEnabled ? "ON" : "OFF"}
+                    </button>
+                  </ConfigField>
+                  <ConfigField label="退避策略">
+                    <select className={selectClass} value={draftSettings.backoffStrategy} onChange={(event) => setDraftSettings({ ...draftSettings, backoffStrategy: event.target.value as DashboardSettings["backoffStrategy"] })}>
+                      <option value="exponential">Exponential</option>
+                      <option value="linear">Linear</option>
+                      <option value="fixed">Fixed</option>
+                    </select>
+                  </ConfigField>
+                  <ConfigField label="基础退避（ms）">
+                    <input type="number" className={inputClass} value={draftSettings.baseBackoffMs} onChange={(event) => setDraftSettings({ ...draftSettings, baseBackoffMs: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="最大退避（ms）" error={settingsErrors.maxBackoffMs}>
+                    <input type="number" className={inputClass} value={draftSettings.maxBackoffMs} onChange={(event) => setDraftSettings({ ...draftSettings, maxBackoffMs: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="Paper 初始资金（USDT）" error={settingsErrors.paperBalance}>
+                    <input type="number" className={inputClass} value={draftSettings.paperBalance} onChange={(event) => setDraftSettings({ ...draftSettings, paperBalance: Number(event.target.value) })} />
+                  </ConfigField>
+                  <ConfigField label="默认下单数量">
+                    <input className={inputClass} value={draftSettings.defaultQuantity} onChange={(event) => setDraftSettings({ ...draftSettings, defaultQuantity: event.target.value })} />
+                  </ConfigField>
+                </SettingsSection>
+
+                {Object.keys(settingsErrors).length > 0 && (
+                  <div className="rounded-lg border border-rose-400/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                    存在 {Object.keys(settingsErrors).length} 个校验错误，请检查上方红色提示。
                   </div>
-                </div>
+                )}
               </div>
             </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <button type="button" className="h-8 rounded bg-zinc-800 px-3 text-xs" onClick={() => {
-                setDraftSettings(DEFAULT_SETTINGS);
-                setSymbolsText(DEFAULT_SETTINGS.symbols.join(", "));
-                setIntervalsText(DEFAULT_SETTINGS.intervals.join(", "));
-              }}>恢复默认</button>
-              <button type="button" className="h-8 rounded bg-sky-600 px-3 text-xs font-medium text-white" onClick={() => {
-                const symbols = parseList(symbolsText);
-                const intervals = parseList(intervalsText);
-                const next = {
-                  ...draftSettings,
-                  symbols: symbols.length ? symbols : DEFAULT_SETTINGS.symbols,
-                  intervals: intervals.length ? intervals : DEFAULT_SETTINGS.intervals,
-                  apiBaseUrl: normalizeBaseUrl(draftSettings.apiBaseUrl) || DEFAULT_SETTINGS.apiBaseUrl,
-                  paperApiBaseUrl: normalizeBaseUrl(draftSettings.paperApiBaseUrl) || DEFAULT_SETTINGS.paperApiBaseUrl,
-                };
-                setSettings(next);
-                setSymbolsText(next.symbols.join(", "));
-                setIntervalsText(next.intervals.join(", "));
-                setShowSettings(false);
-                appendLog("info", `配置已保存：主后端 ${next.apiBaseUrl} · Paper ${next.paperApiBaseUrl}`);
-              }}>保存并连接</button>
+
+            <div className="flex items-center justify-between gap-3 border-t border-cyan-400/20 bg-black/50 px-5 py-3">
+              <p className="text-[11px] text-cyan-300/70">保存即写入后端持久化配置；凭据仅显示状态，不返回明文。</p>
+              <div className="flex gap-2">
+                <button type="button" className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300" onClick={() => {
+                  setDraftSettings(DEFAULT_SETTINGS);
+                  setSymbolsText(DEFAULT_SETTINGS.symbols.join(", "));
+                  setIntervalsText(DEFAULT_SETTINGS.intervals.join(", "));
+                  setSettingsErrors({});
+                }}>恢复默认</button>
+                <button type="button" className="rounded-md bg-gradient-to-r from-cyan-500 to-violet-500 px-4 py-1.5 text-xs font-semibold text-black disabled:opacity-50" disabled={settingsSaving} onClick={() => submitSettings(draftSettings)}>
+                  {settingsSaving ? "保存中" : "校验并保存"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingRiskSave && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4" role="dialog" aria-modal="true">
+          <div className="w-[420px] rounded-xl border border-rose-400/40 bg-[#0a0208] p-4 shadow-[0_0_40px_rgba(244,63,94,0.18)]">
+            <h3 className="text-base font-semibold text-rose-200">高风险配置二次确认</h3>
+            <p className="mt-3 text-sm text-rose-100/85">本次保存包含实盘、自动下单或 Kill Switch 风险开关。请确认你理解其影响。</p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button type="button" className="h-9 rounded-md border border-zinc-700 text-sm text-zinc-300" onClick={() => setPendingRiskSave(null)}>取消</button>
+              <button type="button" className="h-9 rounded-md bg-rose-600 text-sm font-semibold text-white disabled:opacity-50" disabled={settingsSaving} onClick={() => void persistSettings(pendingRiskSave)}>{settingsSaving ? "保存中" : "我已确认"}</button>
             </div>
           </div>
         </div>

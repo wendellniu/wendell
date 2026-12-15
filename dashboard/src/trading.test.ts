@@ -3,13 +3,14 @@ import { calculateLiveQuantity, resolveOrderQuantity } from "./trading";
 
 describe("calculateLiveQuantity", () => {
   it.each([0.1, 0.25, 0.5, 1.0])(
-    "uses the smaller of balance and the 50 USDT cap at %s",
+    "uses the smaller of balance and the configured cap at %s",
     (fraction) => {
       const result = calculateLiveQuantity({
         availableBalance: 10_000,
         leverage: 10,
         price: 45_000,
         fraction,
+        maxNotionalUsd: 50,
       });
 
       expect(result?.notional).toBeLessThanOrEqual(50);
@@ -17,23 +18,25 @@ describe("calculateLiveQuantity", () => {
     },
   );
 
-  it("clamps a high-balance ratio to the 50 USDT cap", () => {
+  it("clamps a high-balance ratio to the configured cap", () => {
     const result = calculateLiveQuantity({
       availableBalance: 10_000,
       leverage: 10,
       price: 45_000,
       fraction: 1,
+      maxNotionalUsd: 50,
     });
 
     expect(result?.quantity).toBeCloseTo(50 / 45_000);
   });
 
-  it("uses balance when it is below the cap", () => {
+  it("uses balance when it is below the configured cap", () => {
     const result = calculateLiveQuantity({
       availableBalance: 2,
       leverage: 10,
       price: 100,
       fraction: 0.1,
+      maxNotionalUsd: 50,
     });
 
     expect(result?.notional).toBeCloseTo(2);
@@ -50,17 +53,19 @@ describe("resolveOrderQuantity", () => {
         leverage: 10,
         price: 45_000,
         fraction: 1,
+        maxNotionalUsd: 50,
       }),
     ).toEqual({ quantity: null, notional: null, truncated: false });
   });
 
-  it("blocks live sizing from exceeding the 50 USDT cap", () => {
+  it("blocks live sizing from exceeding the configured cap", () => {
     const result = resolveOrderQuantity({
       mode: "live",
       availableBalance: 10_000,
       leverage: 10,
       price: 45_000,
       fraction: 1,
+      maxNotionalUsd: 50,
     });
 
     expect(result).toEqual({

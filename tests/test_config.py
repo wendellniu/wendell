@@ -1,0 +1,70 @@
+import json
+
+from fastapi.testclient import TestClient
+
+from app.config_store import RuntimeConfigStore
+from app.main import app
+from app.secrets import decrypt_secret, encrypt_secret
+from app.settings import Settings
+
+
+def test_safe_defaults_and_validation():
+    config = Settings()
+    assert config.execution_mode == "paper"
+    assert config.live_trading_enabled is False
+    assert config.live_auto_trading_enabled is False
+    assert config.auto_trading_enabled is False
+    assert config.kill_switch_enabled is False
+    assert config.max_auto_notional_usd == 50
+    assert config.max_auto_positions == 2
+
+
+def test_config_read_update_persist_and_secret_encryption(tmp_path):
+    config_path = tmp_path / "runtime-config.json"
+    from app.api import get_state
+
+    current = get_state()
+    current.config_store = RuntimeConfigStore(config_path)
+    current.sync_runtime_config()
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/config")
+        assert response.status_code == 200
+        assert response.json()["persisted"] is True
+
+        update = client.post("/api/v1/config", json={
+            "values": {
+                "max_auto_notional_usd": 25,
+                "auto_trading_enabled": False,
+                "symbol_blacklist": ["BADUSDT"],
+            }
+        })
+        assert update.status_code == 200
+        payload = update.json()
+        assert payload["max_auto_notional_usd"] == 25
+        assert payload["auto_trading_enabled"] is False
+        assert payload["symbol_blacklist"] == ["BADUSDT"]
+        assert "plaintext-secret" not in update.text
+
+        audit = client.get("/api/v1/config/audit")
+        assert audit.status_code == 200
+        assert audit.json()[0]["changed_fields"] == [
+            "max_auto_notional_usd",
+            "symbol_blacklist",
+        ]
+
+    persisted = json.loads(config_path.read_text())
+    assert persisted["config"]["max_auto_notional_usd"] == 25
+    assert persisted["audit_log"][0]["changed_by"] == "dashboard"
+
+    restarted = RuntimeConfigStore(config_path)
+    assert restarted.document["config"]["max_auto_notional_usd"] == 25
+
+
+def test_secret_roundtrip_is_not_plaintext(tmp_path, monkeypatch):
+    from app import secrets
+
+    monkeypatch.setattr(secrets, "MASTER_KEY_PATH", tmp_path / "master.key")
+    encrypted = encrypt_secret("plaintext-secret")
+    assert encrypted != "plaintext-secret"
+    assert decrypt_secret(encrypted) == "plaintext-secret"

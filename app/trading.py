@@ -69,7 +69,13 @@ class AutoTradingService:
             "anomaly_reasons": snapshot.anomaly_reasons,
         }
 
-    async def scan_once(self, candidate_limit: int = 20, decision_limit: int = 3) -> dict[str, Any]:
+    async def scan_once(
+        self,
+        candidate_limit: int | None = None,
+        decision_limit: int | None = None,
+    ) -> dict[str, Any]:
+        candidate_limit = candidate_limit or self.settings.candidate_pool_size
+        decision_limit = decision_limit or min(3, self.settings.candidate_pool_size)
         started = time.time()
         status = self.status
         status.running = True
@@ -88,8 +94,8 @@ class AutoTradingService:
         status.progress = "llm_deciding"
 
         llm_configured = bool(self.llm.api_key)
-        if not llm_configured or not self.settings.auto_trading_enabled:
-            status.progress = "llm_not_configured" if not llm_configured else "disabled"
+        if not llm_configured:
+            status.progress = "llm_not_configured"
         else:
             positions = self.paper.state.open_positions
             for snapshot in candidates[:decision_limit]:
@@ -163,8 +169,7 @@ class AutoTradingService:
 
     def _prompt(self, snapshot: MarketSnapshot, positions: list[dict[str, Any]]) -> str:
         return (
-            "You are a cautious Binance Futures trading decision engine. Return only one JSON object. "
-            "Allowed actions: long, short, close, partial_close, hold. Prefer hold unless multiple factors align. "
+            f"{self.settings.llm_auto_prompt_template} "
             f"Hard rules: notional {self.settings.max_auto_notional_usd} USD, leverage {self.settings.max_auto_leverage}x, "
             f"max open positions {self.settings.max_auto_positions}. "
             f"Open positions: {[{'symbol': item['symbol'], 'side': item['side'], 'notional': item['notional']} for item in positions]}. "
@@ -177,7 +182,11 @@ class AutoTradingService:
                 try:
                     if self.status.enabled and self.llm.api_key:
                         await self.scan_once()
-                    await asyncio.sleep(self.settings.auto_scan_interval_seconds)
+                    await asyncio.sleep(
+                        self.settings.llm_decision_interval_seconds
+                        if self.settings.auto_scan_enabled
+                        else self.settings.auto_scan_interval_seconds
+                    )
                 except Exception as error:
                     self.status.last_error = str(error)
                     self.status.progress = "failed"

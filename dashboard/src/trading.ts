@@ -1,5 +1,3 @@
-export const LIVE_MAX_NOTIONAL_USDT = 50;
-
 export type TradingMode = "paper" | "live";
 
 export type OrderSizingInput = {
@@ -8,6 +6,7 @@ export type OrderSizingInput = {
   leverage: number;
   price: number;
   fraction: number;
+  maxNotionalUsd: number;
 };
 
 export function calculateLiveQuantity({
@@ -15,6 +14,7 @@ export function calculateLiveQuantity({
   leverage,
   price,
   fraction,
+  maxNotionalUsd,
 }: Omit<OrderSizingInput, "mode">) {
   if (!Number.isFinite(price) || price <= 0) return null;
   if (!Number.isFinite(availableBalance) || availableBalance <= 0) return null;
@@ -22,7 +22,8 @@ export function calculateLiveQuantity({
   if (!Number.isFinite(fraction) || fraction <= 0) return null;
 
   const balanceNotional = availableBalance * leverage * fraction;
-  const notional = Math.min(balanceNotional, LIVE_MAX_NOTIONAL_USDT);
+  if (!Number.isFinite(maxNotionalUsd) || maxNotionalUsd <= 0) return null;
+  const notional = Math.min(balanceNotional, maxNotionalUsd);
   return { quantity: notional / price, notional };
 }
 
@@ -37,6 +38,6 @@ export function resolveOrderQuantity(input: OrderSizingInput) {
   return {
     quantity: liveQuantity.quantity,
     notional: liveQuantity.notional,
-    truncated: liveQuantity.notional >= LIVE_MAX_NOTIONAL_USDT,
+    truncated: liveQuantity.notional >= input.maxNotionalUsd,
   };
 }

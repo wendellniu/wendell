@@ -85,6 +85,11 @@ class PaperEngine:
         self.max_positions = max_positions
         self.max_leverage = max_leverage
 
+    def configure(self, initial_balance: float, max_notional: float, max_positions: int, max_leverage: float) -> None:
+        self.max_notional = max_notional
+        self.max_positions = max_positions
+        self.max_leverage = max_leverage
+
     def _event(self, request_id: str, action: str, symbol: str, accepted: bool, reason: str | None, started: float) -> dict[str, Any]:
         event = RiskEvent(
             request_id=request_id,
