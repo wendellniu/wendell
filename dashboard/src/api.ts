@@ -183,6 +183,7 @@ export async function fetchCandles(
     `${baseUrl}/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`,
     {},
     1,
+    12000,
   );
 }
 
