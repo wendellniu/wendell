@@ -6,6 +6,17 @@
     <string>com.charlesniu.quant-paper.current</string>
     <key>WorkingDirectory</key>
     <string>/Users/charlesniu/multica_workspaces_desktop-api.multica.ai/europa-qap1-32cd8baa1297/euro-26-b4fdd6ad927d/workdir/wendell</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>ENVIRONMENT</key>
+      <string>production</string>
+      <key>LIVE_TRADING_ENABLED</key>
+      <string>false</string>
+      <key>LIVE_AUTO_TRADING_ENABLED</key>
+      <string>false</string>
+      <key>KILL_SWITCH_ENABLED</key>
+      <string>false</string>
+    </dict>
     <key>ProgramArguments</key>
     <array>
       <string>/bin/bash</string>
