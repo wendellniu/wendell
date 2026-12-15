@@ -21,6 +21,17 @@ export type OrderState = {
   reason: string | null;
 };
 
+export type OrderFill = {
+  id: string;
+  order_id: string;
+  exchange_trade_id: string | null;
+  quantity: string;
+  price: string;
+  commission: string;
+  commission_asset: string | null;
+  executed_at: string;
+};
+
 export type OrderAction = "submit" | "cancel" | "query";
 
 export type StrategyState = {
@@ -169,7 +180,13 @@ export async function fetchSignals(baseUrl: string) {
 }
 
 export async function fetchRiskEvents(baseUrl: string) {
-  return requestJson<RiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+  try {
+    return await requestJson<RiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    if (status === 404) return [];
+    throw error;
+  }
 }
 
 export async function fetchPaperAccountSummary(baseUrl: string) {
@@ -184,8 +201,9 @@ export async function fetchPaperRiskEvents(baseUrl: string) {
   return requestJson<PaperRiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
 }
 
-export async function fetchOrders(baseUrl: string) {
-  return requestJson<OrderState[]>(`${baseUrl}/orders/binance`, {}, 1);
+export async function fetchOrders(baseUrl: string, exchange: string, symbol?: string) {
+  const query = symbol ? `?symbol=${encodeURIComponent(symbol)}` : "";
+  return requestJson<OrderState[]>(`${baseUrl}/orders/${encodeURIComponent(exchange)}${query}`, {}, 1);
 }
 
 export async function submitOrder(baseUrl: string, body: Record<string, unknown>) {
@@ -196,15 +214,23 @@ export async function submitOrder(baseUrl: string, body: Record<string, unknown>
   });
 }
 
-export async function cancelOrder(baseUrl: string, orderId: string) {
+export async function cancelOrder(baseUrl: string, exchange: string, orderId: string) {
   return requestJson<OrderState>(
-    `${baseUrl}/orders/${encodeURIComponent(orderId)}/cancel`,
-    { method: "POST" },
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}`,
+    { method: "DELETE" },
   );
 }
 
-export async function queryOrder(baseUrl: string, orderId: string) {
+export async function queryOrder(baseUrl: string, exchange: string, orderId: string) {
   return requestJson<OrderState>(
-    `${baseUrl}/orders/${encodeURIComponent(orderId)}`,
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}`,
+  );
+}
+
+export async function fetchOrderFills(baseUrl: string, exchange: string, orderId: string) {
+  return requestJson<OrderFill[]>(
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}/fills`,
+    {},
+    1,
   );
 }

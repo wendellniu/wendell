@@ -9,6 +9,7 @@ import {
   cancelOrder,
   fetchCandles,
   fetchHealth,
+  fetchOrderFills,
   fetchOrders,
   fetchPaperAccountSummary,
   fetchPaperPositions,
@@ -21,6 +22,7 @@ import {
   type Candle,
   type Health,
   type OrderAction,
+  type OrderFill,
   type OrderState,
   type PaperAccountSummary,
   type PaperPosition,
@@ -108,6 +110,7 @@ export default function App() {
   const [signals, setSignals] = useState<LoadState<Signal[]>>({ state: "empty" });
   const [risks, setRisks] = useState<LoadState<RiskEvent[]>>({ state: "empty" });
   const [orders, setOrders] = useState<LoadState<OrderState[]>>({ state: "empty" });
+  const [fills, setFills] = useState<LoadState<OrderFill[]>>({ state: "empty" });
   const [paperAccount, setPaperAccount] = useState<LoadState<PaperAccountSummary>>({ state: "loading" });
   const [paperPositions, setPaperPositions] = useState<LoadState<PaperPosition[]>>({ state: "empty" });
   const [paperRisks, setPaperRisks] = useState<LoadState<PaperRiskEvent[]>>({ state: "empty" });
@@ -176,6 +179,53 @@ export default function App() {
     };
   }, [candlesReady]);
 
+  const loadList = useCallback(async <T,>(
+    set: (value: LoadState<T[]>) => void,
+    load: () => Promise<T[]>,
+    label: string,
+  ) => {
+    try {
+      const data = await load();
+      set(data.length ? { state: "ready", data } : { state: "empty" });
+      return data;
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      set(status === 404 ? { state: "empty", message: "当前后端未提供该接口" } : { state: "error", message: errorMessage(error) });
+      if (status !== 404) appendLog("error", `${label}加载失败：${errorMessage(error)}`);
+      return [];
+    }
+  }, [appendLog]);
+
+  const loadFills = useCallback(async (currentSettings: DashboardSettings, rows: OrderState[]) => {
+    setFills({ state: "loading" });
+    try {
+      const responses = await Promise.all(rows.slice(0, 50).map(async (row) => {
+        try {
+          return await fetchOrderFills(currentSettings.apiBaseUrl, currentSettings.exchange, row.order_id);
+        } catch (error) {
+          const status = (error as { status?: number }).status;
+          if (status === 404) return [];
+          throw error;
+        }
+      }));
+      const data = responses.flat();
+      setFills(data.length ? { state: "ready", data } : { state: "empty" });
+    } catch (error) {
+      setFills({ state: "error", message: errorMessage(error) });
+      appendLog("error", `成交加载失败：${errorMessage(error)}`);
+    }
+  }, [appendLog]);
+
+  const refreshCandles = useCallback(async (currentSettings: DashboardSettings, selectedSymbol: string, selectedInterval: string) => {
+    try {
+      const data = await fetchCandles(currentSettings.apiBaseUrl, selectedSymbol, selectedInterval, currentSettings.candleLimit);
+      setCandles(data.length ? { state: "ready", data } : { state: "empty", message: "后端未返回 K 线数据" });
+    } catch (error) {
+      setCandles({ state: "error", message: errorMessage(error) });
+      appendLog("error", `行情请求失败：${errorMessage(error)}`);
+    }
+  }, [appendLog]);
+
   useEffect(() => {
     if (candles.state !== "ready" || !candleSeriesRef.current || !volumeSeriesRef.current) return;
     const sorted = [...candles.data].sort((a, b) => new Date(a.open_time).getTime() - new Date(b.open_time).getTime());
@@ -206,6 +256,7 @@ export default function App() {
     setSignals({ state: "empty" });
     setRisks({ state: "empty" });
     setOrders({ state: "empty" });
+    setFills({ state: "empty" });
     setPaperAccount({ state: "loading" });
     setPaperPositions({ state: "empty" });
     setPaperRisks({ state: "empty" });
@@ -222,39 +273,38 @@ export default function App() {
       setCandles({ state: "error", message: errorMessage(error) });
       appendLog("error", `行情请求失败：${errorMessage(error)}`);
     }
-    const loadList = async <T,>(
-      set: (value: LoadState<T[]>) => void,
-      load: () => Promise<T[]>,
-      label: string,
-    ) => {
-      try {
-        const data = await load();
-        set(data.length ? { state: "ready", data } : { state: "empty" });
-      } catch (error) {
-        const status = (error as { status?: number }).status;
-        set(status === 404 ? { state: "empty", message: "当前后端未提供该接口" } : { state: "error", message: errorMessage(error) });
-        appendLog("error", `${label}加载失败：${errorMessage(error)}`);
-      }
-    };
-    await Promise.all([
+    const [, , , orderRows] = await Promise.all([
       loadList(setStrategies, () => fetchStrategies(baseUrl), "策略"),
       loadList(setSignals, () => fetchSignals(baseUrl), "信号"),
       loadList(setRisks, () => fetchRiskEvents(baseUrl), "风控"),
-      loadList(setOrders, () => fetchOrders(baseUrl), "订单"),
+      loadList(setOrders, () => fetchOrders(baseUrl, currentSettings.exchange, selectedSymbol), "订单"),
       loadList(setPaperPositions, () => fetchPaperPositions(currentSettings.paperApiBaseUrl), "Paper 持仓"),
       loadList(setPaperRisks, () => fetchPaperRiskEvents(currentSettings.paperApiBaseUrl), "Paper 风控"),
     ]);
+    await loadFills(currentSettings, orderRows ?? []);
     try {
       setPaperAccount({ state: "ready", data: await fetchPaperAccountSummary(currentSettings.paperApiBaseUrl) });
     } catch (error) {
       setPaperAccount({ state: "error", message: errorMessage(error) });
       appendLog("error", `Paper 账户加载失败：${errorMessage(error)}`);
     }
-  }, [appendLog]);
+  }, [appendLog, loadFills, loadList]);
 
   useEffect(() => {
     void loadAll(settings, symbol, interval);
-  }, [loadAll, settings, symbol, interval]);
+  }, [loadAll, settings]);
+
+  useEffect(() => {
+    void refreshCandles(settings, symbol, interval);
+  }, [refreshCandles, settings, symbol, interval]);
+
+  useEffect(() => {
+    if (settings.refreshIntervalMs <= 0) return;
+    const timer = window.setInterval(() => {
+      void refreshCandles(settings, symbol, interval);
+    }, settings.refreshIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [refreshCandles, settings, symbol, interval]);
 
   useEffect(() => {
     if (settings.refreshIntervalMs <= 0) return;
@@ -275,7 +325,7 @@ export default function App() {
   const estimate = unitPrice * Number(quantity || 0);
   const healthText = health.state === "ready" ? `${health.data.status} · ${health.data.environment}` : health.state === "error" ? "离线" : "检测中";
   const connected = health.state === "ready";
-  const alertCount = [health, candles, strategies, signals, risks, orders, order, paperAccount, paperPositions, paperRisks].filter((item) => item.state === "error").length;
+  const alertCount = [health, candles, strategies, signals, risks, orders, fills, order, paperAccount, paperPositions, paperRisks].filter((item) => item.state === "error").length;
 
   const executeOrder = useCallback(async (request: PendingOrder) => {
     setOrder({ state: "loading" });
@@ -301,14 +351,14 @@ export default function App() {
   const runOrderControl = useCallback(async (action: OrderAction) => {
     setOrder({ state: "loading" });
     try {
-      const data = action === "cancel" ? await cancelOrder(settings.apiBaseUrl, orderId) : await queryOrder(settings.apiBaseUrl, orderId);
+      const data = action === "cancel" ? await cancelOrder(settings.apiBaseUrl, settings.exchange, orderId) : await queryOrder(settings.apiBaseUrl, settings.exchange, orderId);
       setOrder({ state: "ready", data });
       appendLog("info", `订单${action === "cancel" ? "撤回" : "查询"}成功：${orderId}`);
     } catch (error) {
       setOrder({ state: "error", message: errorMessage(error) });
       appendLog("error", `订单${action === "cancel" ? "撤回" : "查询"}失败：${errorMessage(error)}`);
     }
-  }, [appendLog, orderId, settings.apiBaseUrl]);
+  }, [appendLog, orderId, settings.exchange, settings.apiBaseUrl]);
 
   const marketRows = settings.symbols.map((item) => {
     const rows = item === symbol && candles.state === "ready" ? candles.data : [];
@@ -344,11 +394,11 @@ export default function App() {
             setIntervalsText(settings.intervals.join(", "));
             setShowSettings(true);
           }} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">设置</button>
-          <button type="button" onClick={() => void loadAll(settings, symbol, interval)} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">刷新</button>
+          <button type="button" onClick={() => void refreshCandles(settings, symbol, interval)} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">刷新</button>
         </div>
         {showAlerts && (
           <div className="absolute right-3 top-12 z-30 w-80 rounded-lg border border-zinc-700 bg-zinc-900 p-3 text-xs shadow-xl">
-            {alertCount === 0 ? "当前没有请求错误。" : [health, candles, strategies, signals, risks, orders, order].map((item, index) => item.state === "error" && <p key={index} className="text-rose-300">{item.message}</p>)}
+            {alertCount === 0 ? "当前没有请求错误。" : [health, candles, strategies, signals, risks, orders, fills, order, paperAccount, paperPositions, paperRisks].map((item, index) => item.state === "error" && <p key={index} className="text-rose-300">{item.message}</p>)}
           </div>
         )}
       </header>
@@ -410,7 +460,21 @@ export default function App() {
                   ))}
                 </DataTable>
               ) : orders.state === "error" ? <p className="p-3 text-xs text-rose-300">{orders.message}</p> : <LoadBlock state={orders.state} empty={orders.state === "empty" ? orders.message : undefined} />)}
-              {bottomTab === "fills" && <LoadBlock state="empty" empty="成交接口就绪后展示" />}
+              {bottomTab === "fills" && (fills.state === "ready" ? (
+                <DataTable headings={["时间", "订单 ID", "数量", "价格", "手续费", "资产", "成交 ID"]}>
+                  {fills.data.map((item) => (
+                    <tr key={item.id}>
+                      <td className="px-3 py-2">{formatDate(item.executed_at)}</td>
+                      <td className="break-all px-3 py-2">{item.order_id}</td>
+                      <td className="px-3 py-2">{number(item.quantity)}</td>
+                      <td className="px-3 py-2">{number(item.price)}</td>
+                      <td className="px-3 py-2">{number(item.commission)}</td>
+                      <td className="px-3 py-2">{item.commission_asset ?? "—"}</td>
+                      <td className="break-all px-3 py-2">{item.exchange_trade_id ?? "—"}</td>
+                    </tr>
+                  ))}
+                </DataTable>
+              ) : fills.state === "error" ? <p className="p-3 text-xs text-rose-300">{fills.message}</p> : <LoadBlock state={fills.state} empty={fills.state === "empty" ? "当前没有成交记录" : undefined} />)}
               {bottomTab === "signals" && (signals.state === "ready" ? (
                 <DataTable headings={["时间", "策略", "交易对", "动作", "原因"]}>
                   {signals.data.map((item, index) => (
