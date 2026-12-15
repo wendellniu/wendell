@@ -9,6 +9,8 @@ import {
   type Health,
   type OrderAction,
   type OrderState,
+  fetchPaperSnapshot,
+  type PaperSnapshot,
 } from "./api";
 
 type LoadState<T> =
@@ -61,6 +63,7 @@ export default function App() {
   const [orderQuantity, setOrderQuantity] = useState("0.001");
   const [orderPrice, setOrderPrice] = useState("");
   const [order, setOrder] = useState<LoadState<OrderState>>({ state: "empty" });
+  const [paper, setPaper] = useState<LoadState<PaperSnapshot>>({ state: "loading" });
 
   useEffect(() => {
     localStorage.setItem(API_BASE_URL_KEY, apiBaseUrl);
@@ -126,9 +129,22 @@ export default function App() {
     void loadHealth(savedBaseUrl);
   }, [savedBaseUrl, loadHealth]);
 
+  const loadPaper = useCallback(async (baseUrl: string) => {
+    setPaper({ state: "loading" });
+    try {
+      setPaper({ state: "ready", data: await fetchPaperSnapshot(baseUrl) });
+    } catch (error) {
+      setPaper({ state: "error", message: error instanceof Error ? error.message : "请求失败" });
+    }
+  }, []);
+
   useEffect(() => {
     void loadCandles(savedBaseUrl, symbol, interval);
   }, [savedBaseUrl, symbol, interval, loadCandles]);
+
+  useEffect(() => {
+    void loadPaper(savedBaseUrl);
+  }, [savedBaseUrl, loadPaper]);
 
   return (
     <main className="min-h-screen bg-slate-50 p-6">
@@ -214,6 +230,72 @@ export default function App() {
               <p className="text-sm text-rose-600">{candles.message}</p>
             ) : (
               <StateMessage state={candles.state} />
+            )}
+          </Panel>
+
+          <Panel title="Paper 合约账户">
+            <button type="button" className="mb-4 rounded-md border border-slate-300 px-3 py-1.5 text-sm" onClick={() => void loadPaper(savedBaseUrl)}>
+              刷新
+            </button>
+            {paper.state === "ready" ? (
+              <div className="space-y-4 text-sm">
+                <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  <div><dt className="text-slate-500">余额</dt><dd>${paper.data.summary.balance}</dd></div>
+                  <div><dt className="text-slate-500">已用保证金</dt><dd>${paper.data.summary.used_margin}</dd></div>
+                  <div><dt className="text-slate-500">未实现盈亏</dt><dd>${paper.data.summary.unrealized_pnl}</dd></div>
+                  <div><dt className="text-slate-500">已实现盈亏</dt><dd>${paper.data.summary.realized_pnl}</dd></div>
+                  <div><dt className="text-slate-500">累计收益率</dt><dd>{(Number(paper.data.summary.total_return_rate) * 100).toFixed(2)}%</dd></div>
+                  <div><dt className="text-slate-500">当前仓位</dt><dd>{paper.data.summary.open_positions}/2</dd></div>
+                </dl>
+                <div>
+                  <h3 className="mb-2 font-medium">当前仓位</h3>
+                  {paper.data.positions.length ? (
+                    <ul className="space-y-2">
+                      {paper.data.positions.map((position) => (
+                        <li key={position.position_id} className="rounded-lg border border-slate-200 p-3">
+                          {position.symbol} · {position.side === "long" ? "多" : "空"} · 名义 ${position.notional} · 保证金 ${position.margin_used}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-slate-500">暂无未平仓合约</p>
+                  )}
+                </div>
+                <div>
+                  <h3 className="mb-2 font-medium">最新自动决策</h3>
+                  {paper.data.decisions.length ? (
+                    <div className="rounded-lg bg-slate-50 p-3">
+                      <div className="font-medium">{paper.data.decisions.at(-1)?.direction.toUpperCase()} · 置信度 {(Number(paper.data.decisions.at(-1)?.confidence ?? 0) * 100).toFixed(0)}%</div>
+                      <ul className="mt-2 list-disc pl-5 text-slate-600">
+                        {paper.data.decisions.at(-1)?.reasons.map((reason) => <li key={reason}>{reason}</li>)}
+                      </ul>
+                    </div>
+                  ) : (
+                    <p className="text-slate-500">暂无自动决策</p>
+                  )}
+                </div>
+                <div>
+                  <h3 className="mb-2 font-medium">风控日志</h3>
+                  {paper.data.riskEvents.length ? (
+                    <ul className="max-h-36 space-y-1 overflow-auto">
+                      {paper.data.riskEvents.slice(-10).reverse().map((event) => (
+                        <li key={event.request_id} className={event.accepted ? "text-emerald-600" : "text-rose-600"}>
+                          {event.action} · {event.symbol} · {event.accepted ? "通过" : `拒绝：${event.reason ?? "未知"}`}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-slate-500">暂无风控事件</p>
+                  )}
+                </div>
+                <div className="text-slate-500">
+                  决策平均 {paper.data.latency.decision_latency_avg_ms ?? "—"}ms · P95 {paper.data.latency.decision_latency_p95_ms ?? "—"}ms · RTT {paper.data.latency.exchange_rtt_avg_ms ?? "—"}ms
+                </div>
+              </div>
+            ) : paper.state === "error" ? (
+              <p className="text-sm text-rose-600">{paper.message}</p>
+            ) : (
+              <StateMessage state={paper.state} />
             )}
           </Panel>
 
