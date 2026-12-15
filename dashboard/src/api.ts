@@ -96,6 +96,11 @@ export type PaperRiskEvent = {
   created_at: string;
 };
 
+export type PaperOrderResponse = {
+  signal: Record<string, unknown>;
+  position: PaperPosition;
+};
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -122,8 +127,12 @@ async function requestJson<T>(
       });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    const message =
-          typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`;
+    const detail = body?.detail;
+    const message = typeof detail === "string"
+      ? detail
+      : typeof detail?.reason === "string"
+        ? detail.reason
+        : `HTTP ${response.status}`;
     throw new ApiError(message, response.status);
   }
       return (await response.json()) as T;
@@ -208,6 +217,14 @@ export async function fetchOrders(baseUrl: string, exchange: string, symbol?: st
 
 export async function submitOrder(baseUrl: string, body: Record<string, unknown>) {
   return requestJson<OrderState>(`${baseUrl}/orders`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function submitPaperOrder(baseUrl: string, body: Record<string, unknown>) {
+  return requestJson<PaperOrderResponse>(`${baseUrl}/auto/orders`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

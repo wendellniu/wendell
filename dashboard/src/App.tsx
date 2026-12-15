@@ -19,12 +19,14 @@ import {
   fetchStrategies,
   queryOrder,
   submitOrder,
+  submitPaperOrder,
   type Candle,
   type Health,
   type OrderAction,
   type OrderFill,
   type OrderState,
   type PaperAccountSummary,
+  type PaperOrderResponse,
   type PaperPosition,
   type PaperRiskEvent,
   type RiskEvent,
@@ -48,6 +50,7 @@ type LoadState<T> =
 
 type Side = "buy" | "sell";
 type OrderType = "limit" | "market";
+type ExecutionMode = "paper" | "live";
 type BottomTab = "orders" | "fills" | "signals" | "risks" | "paper_positions" | "paper_risks" | "logs";
 type LogEntry = { time: string; level: "info" | "error"; message: string };
 type PendingOrder = { side: Side; type: OrderType; quantity: string; price: string };
@@ -119,10 +122,13 @@ export default function App() {
   const [favorites, setFavorites] = useState<string[]>(["BTCUSDT", "ETHUSDT"]);
   const [side, setSide] = useState<Side>("buy");
   const [orderType, setOrderType] = useState<OrderType>("limit");
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>("paper");
+  const [liveArmed, setLiveArmed] = useState(false);
   const [quantity, setQuantity] = useState(settings.defaultQuantity);
   const [price, setPrice] = useState("");
   const [pendingOrder, setPendingOrder] = useState<PendingOrder | null>(null);
   const [order, setOrder] = useState<LoadState<OrderState>>({ state: "empty" });
+  const [paperOrder, setPaperOrder] = useState<LoadState<PaperOrderResponse>>({ state: "empty" });
   const [orderId, setOrderId] = useState("");
   const [bottomTab, setBottomTab] = useState<BottomTab>("orders");
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -328,6 +334,42 @@ export default function App() {
   const alertCount = [health, candles, strategies, signals, risks, orders, fills, order, paperAccount, paperPositions, paperRisks].filter((item) => item.state === "error").length;
 
   const executeOrder = useCallback(async (request: PendingOrder) => {
+    if (executionMode === "paper") {
+      setPaperOrder({ state: "loading" });
+      try {
+        const response = await submitPaperOrder(settings.paperApiBaseUrl, {
+          symbol,
+          side: request.side === "buy" ? "long" : "short",
+          notional: estimate.toFixed(2),
+          leverage: "1",
+          candles: candles.state === "ready" ? candles.data.map((item) => ({
+            symbol: item.symbol,
+            interval,
+            open_time: item.open_time,
+            open: item.open,
+            high: item.high,
+            low: item.low,
+            close: item.close,
+            volume: item.volume,
+            closed: item.closed,
+          })) : [],
+        });
+        setPaperOrder({ state: "ready", data: response });
+        appendLog("info", `Paper 下单成功：${response.position.side.toUpperCase()} ${symbol} ${response.position.notional}`);
+        const [summary, positions] = await Promise.all([
+          fetchPaperAccountSummary(settings.paperApiBaseUrl),
+          fetchPaperPositions(settings.paperApiBaseUrl),
+        ]);
+        setPaperAccount({ state: "ready", data: summary });
+        setPaperPositions(positions.length ? { state: "ready", data: positions } : { state: "empty" });
+      } catch (error) {
+        setPaperOrder({ state: "error", message: errorMessage(error) });
+        appendLog("error", `Paper 下单失败：${errorMessage(error)}`);
+      } finally {
+        setPendingOrder(null);
+      }
+      return;
+    }
     setOrder({ state: "loading" });
     try {
       const data = await submitOrder(settings.apiBaseUrl, {
@@ -346,7 +388,7 @@ export default function App() {
     } finally {
       setPendingOrder(null);
     }
-  }, [appendLog, settings.exchange, settings.apiBaseUrl, symbol]);
+  }, [appendLog, candles, estimate, executionMode, interval, settings.exchange, settings.apiBaseUrl, settings.paperApiBaseUrl, symbol]);
 
   const runOrderControl = useCallback(async (action: OrderAction) => {
     setOrder({ state: "loading" });
@@ -536,6 +578,22 @@ export default function App() {
         <div className="grid min-h-0 grid-rows-[auto_auto_auto_minmax(0,1fr)] gap-2">
           <Card title="下单">
             <div className="grid grid-cols-2 gap-2 p-3">
+              {(["paper", "live"] as ExecutionMode[]).map((item) => (
+                <button key={item} type="button" disabled={item === "live" && !liveArmed} onClick={() => setExecutionMode(item)} className={`h-7 rounded text-xs ${executionMode === item ? (item === "paper" ? "bg-emerald-600 text-white" : "bg-rose-600 text-white") : "bg-zinc-800 text-zinc-400 disabled:opacity-50"}`}>{item === "paper" ? "Paper" : "实盘"}</button>
+              ))}
+              <label className="col-span-2 flex items-center gap-2 text-xs text-zinc-400">
+                <input type="checkbox" checked={liveArmed} onChange={(event) => {
+                  setLiveArmed(event.target.checked);
+                  if (!event.target.checked) setExecutionMode("paper");
+                }} />
+                显式开启实盘（默认关闭）
+              </label>
+              {executionMode === "paper" && (
+                <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">Paper 模式：默认锁定，按名义金额模拟。</p>
+              )}
+              {executionMode === "live" && (
+                <p className="col-span-2 rounded bg-rose-500/10 px-2 py-1 text-xs text-rose-300">实盘模式已显式开启，请核对价格与数量。</p>
+              )}
               {(["buy", "sell"] as Side[]).map((item) => (
                 <button key={item} type="button" onClick={() => setSide(item)} className={`h-8 rounded text-sm font-medium ${side === item ? (item === "buy" ? "bg-emerald-600 text-white" : "bg-rose-600 text-white") : "bg-zinc-800 text-zinc-400"}`}>{item === "buy" ? "买入" : "卖出"}</button>
               ))}
@@ -556,8 +614,16 @@ export default function App() {
                 ))}
               </div>
               <p className="col-span-2 text-xs text-zinc-400">预估金额：<span className="text-zinc-200">{estimate.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT</span></p>
-              <button type="button" className={`col-span-2 h-9 rounded text-sm font-semibold ${side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} onClick={() => setPendingOrder({ side, type: orderType, quantity, price })}>确认 {side === "buy" ? "买入" : "卖出"}</button>
-              {order.state === "ready" && <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">订单 {order.data.status} · {order.data.order_id}</p>}
+              <button type="button" className={`col-span-2 h-9 rounded text-sm font-semibold ${side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} onClick={() => setPendingOrder({ side, type: orderType, quantity, price })}>确认 {executionMode === "paper" ? "Paper" : "实盘"} {side === "buy" ? "买入" : "卖出"}</button>
+              {executionMode === "paper" && paperOrder.state === "ready" && (
+                <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">
+                  Paper 仓位 {paperOrder.data.position.position_id.slice(0, 8)} · {paperOrder.data.position.side} · {paperOrder.data.position.notional} USDT
+                </p>
+              )}
+              {executionMode === "paper" && paperOrder.state === "error" && (
+                <p className="col-span-2 rounded bg-rose-500/10 px-2 py-1 text-xs text-rose-300">{paperOrder.message}</p>
+              )}
+              {executionMode === "live" && order.state === "ready" && <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">订单 {order.data.status} · {order.data.order_id}</p>}
               {order.state === "error" && <p className="col-span-2 rounded bg-rose-500/10 px-2 py-1 text-xs text-rose-300">{order.message}</p>}
             </div>
           </Card>
@@ -603,10 +669,12 @@ export default function App() {
               <div className="flex justify-between"><dt>价格</dt><dd>{pendingOrder.type === "limit" ? pendingOrder.price || "—" : "市价"}</dd></div>
               <div className="flex justify-between"><dt>预估</dt><dd>{estimate.toFixed(2)} USDT</dd></div>
             </dl>
-            <p className="mt-3 rounded bg-amber-500/10 px-2 py-1 text-xs text-amber-300">订单将提交到当前后端环境，请核对后再确认。</p>
+            <p className={`mt-3 rounded px-2 py-1 text-xs ${executionMode === "paper" ? "bg-emerald-500/10 text-emerald-300" : "bg-rose-500/10 text-rose-300"}`}>
+              {executionMode === "paper" ? "Paper 模式：使用模拟账户，不发送交易所实盘请求。" : "实盘模式：将发送真实交易所请求，请再次确认。"}
+            </p>
             <div className="mt-4 grid grid-cols-2 gap-2">
               <button type="button" className="h-8 rounded bg-zinc-800 text-sm" onClick={() => setPendingOrder(null)}>取消</button>
-              <button type="button" className={`h-8 rounded text-sm text-white ${pendingOrder.side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} disabled={order.state === "loading"} onClick={() => void executeOrder(pendingOrder)}>{order.state === "loading" ? "提交中" : "确认下单"}</button>
+              <button type="button" className={`h-8 rounded text-sm text-white ${pendingOrder.side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} disabled={executionMode === "paper" ? paperOrder.state === "loading" : order.state === "loading"} onClick={() => void executeOrder(pendingOrder)}>{executionMode === "paper" ? (paperOrder.state === "loading" ? "提交中" : "确认下单") : (order.state === "loading" ? "提交中" : "确认下单")}</button>
             </div>
           </div>
         </div>
