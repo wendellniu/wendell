@@ -101,6 +101,18 @@ def test_partial_save_uses_persisted_config_not_stale_memory(tmp_path):
     assert stale_settings.auto_trading_enabled is True
 
 
+def test_apply_live_config_avoids_invalid_intermediate_state(tmp_path):
+    config_path = tmp_path / "runtime-config.json"
+    store = RuntimeConfigStore(config_path)
+    store.save(Settings(), {"execution_mode": "live", "live_trading_enabled": True})
+
+    settings = Settings()
+    store.apply(settings)
+
+    assert settings.execution_mode == "live"
+    assert settings.live_trading_enabled is True
+
+
 def test_secret_roundtrip_is_not_plaintext(tmp_path, monkeypatch):
     from app import secrets
 
