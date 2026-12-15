@@ -120,6 +120,7 @@ export default function App() {
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const candlesReady = candles.state === "ready";
 
   const appendLog = useCallback((level: LogEntry["level"], message: string) => {
     setLogs((current) => [{ time: new Date().toISOString(), level, message }, ...current].slice(0, 100));
@@ -130,7 +131,7 @@ export default function App() {
   }, [savedBaseUrl]);
 
   useEffect(() => {
-    if (!chartContainerRef.current || chartRef.current) return;
+    if (!candlesReady || !chartContainerRef.current || chartRef.current) return;
     const chart = createChart(chartContainerRef.current, {
       layout: { background: { color: "transparent" }, textColor: "#a1a1aa" },
       grid: { vertLines: { color: "#27272a" }, horzLines: { color: "#27272a" } },
@@ -164,7 +165,7 @@ export default function App() {
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
     };
-  }, []);
+  }, [candlesReady]);
 
   useEffect(() => {
     if (candles.state !== "ready" || !candleSeriesRef.current || !volumeSeriesRef.current) return;
