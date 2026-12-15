@@ -32,6 +32,9 @@ class RuntimeConfigStore:
         except (OSError, json.JSONDecodeError):
             return
 
+    def reload(self) -> None:
+        self.load()
+
     def apply(self, settings: Settings) -> None:
         values = self.document.get("config", {})
         if not values:
@@ -64,16 +67,18 @@ class RuntimeConfigStore:
         values: dict[str, Any],
         changed_by: str = "dashboard",
     ) -> dict[str, Any]:
-        current = settings.model_dump()
+        persisted_values = dict(self.document.get("config", {}))
+        persisted = Settings(**persisted_values)
+        current = persisted.model_dump()
         current.update(values)
         validated = Settings(**current)
         changed = {
             field_name: value
             for field_name, value in values.items()
-            if field_name in Settings.model_fields and current.get(field_name) != getattr(settings, field_name)
+            if field_name in Settings.model_fields and current.get(field_name) != getattr(persisted, field_name)
         }
         for field_name in Settings.model_fields:
-            setattr(settings, field_name, getattr(validated, field_name))
+            object.__setattr__(settings, field_name, getattr(validated, field_name))
         self.document["config"] = {
             field_name: getattr(validated, field_name)
             for field_name in Settings.model_fields

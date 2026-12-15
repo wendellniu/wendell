@@ -256,6 +256,9 @@ async def auto_risk_audit(limit: int = 100, current: AppState = Depends(get_stat
 
 @api_router.get("/config")
 async def read_config(current: AppState = Depends(get_state)) -> dict[str, Any]:
+    current.config_store.reload()
+    current.config_store.apply(settings)
+    current.sync_runtime_config()
     payload = settings.model_dump()
     payload.update({
         "persisted": True,
@@ -276,6 +279,8 @@ async def update_config(body: RuntimeConfigRequest, current: AppState = Depends(
     values = dict(body.values)
     values.pop("encrypted_binance_credentials", None)
     values.pop("encrypted_llm_api_key", None)
+    current.config_store.reload()
+    current.config_store.apply(settings)
     try:
         audit_entry = current.config_store.save(settings, values)
     except ValidationError as error:
