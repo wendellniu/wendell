@@ -21,6 +21,17 @@ export type OrderState = {
   reason: string | null;
 };
 
+export type OrderFill = {
+  id: string;
+  order_id: string;
+  exchange_trade_id: string | null;
+  quantity: string;
+  price: string;
+  commission: string;
+  commission_asset: string | null;
+  executed_at: string;
+};
+
 export type OrderAction = "submit" | "cancel" | "query";
 
 export type StrategyState = {
@@ -46,6 +57,48 @@ export type RiskEvent = {
   rule: string;
   message: string;
   created_at: string;
+};
+
+export type PaperAccountSummary = {
+  balance: string;
+  used_margin: string;
+  unrealized_pnl: string;
+  realized_pnl: string;
+  total_return_rate: string;
+  open_positions: number;
+  initial_balance: string;
+};
+
+export type PaperPosition = {
+  position_id: string;
+  symbol: string;
+  side: string;
+  entry_price: string;
+  quantity: string;
+  notional: string;
+  leverage: string;
+  margin_used: string;
+  opened_at: string;
+  status: string;
+  realized_pnl: string;
+  fees_paid: string;
+  slippage_cost: string;
+  last_price: string;
+};
+
+export type PaperRiskEvent = {
+  request_id: string;
+  action: string;
+  symbol: string;
+  accepted: boolean;
+  reason: string | null;
+  latency_ms: number;
+  created_at: string;
+};
+
+export type PaperOrderResponse = {
+  signal: Record<string, unknown>;
+  position: PaperPosition;
 };
 
 export class ApiError extends Error {
@@ -74,8 +127,12 @@ async function requestJson<T>(
       });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    const message =
-          typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`;
+    const detail = body?.detail;
+    const message = typeof detail === "string"
+      ? detail
+      : typeof detail?.reason === "string"
+        ? detail.reason
+        : `HTTP ${response.status}`;
     throw new ApiError(message, response.status);
   }
       return (await response.json()) as T;
@@ -100,9 +157,10 @@ export async function fetchCandles(
   baseUrl: string,
   symbol: string,
   interval: string,
+  limit = 180,
 ) {
   return requestJson<Candle[]>(
-    `${baseUrl}/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=180`,
+    `${baseUrl}/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`,
     {},
     1,
   );
@@ -113,15 +171,48 @@ export async function fetchStrategies(baseUrl: string) {
 }
 
 export async function fetchSignals(baseUrl: string) {
-  return requestJson<Signal[]>(`${baseUrl}/strategies/signals`, {}, 1);
+  const strategies = await fetchStrategies(baseUrl);
+  const responses = await Promise.all(strategies.map(async (strategy) => {
+    try {
+      return await requestJson<Signal[]>(
+        `${baseUrl}/strategies/${strategy.id}/signals?limit=50`,
+        {},
+        1,
+      );
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      if (status === 404) return [];
+      throw error;
+    }
+  }));
+  return responses.flat();
 }
 
 export async function fetchRiskEvents(baseUrl: string) {
-  return requestJson<RiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+  try {
+    return await requestJson<RiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    if (status === 404) return [];
+    throw error;
+  }
 }
 
-export async function fetchOrders(baseUrl: string) {
-  return requestJson<OrderState[]>(`${baseUrl}/orders/binance`, {}, 1);
+export async function fetchPaperAccountSummary(baseUrl: string) {
+  return requestJson<PaperAccountSummary>(`${baseUrl}/account/summary`, {}, 1);
+}
+
+export async function fetchPaperPositions(baseUrl: string) {
+  return requestJson<PaperPosition[]>(`${baseUrl}/auto/positions`, {}, 1);
+}
+
+export async function fetchPaperRiskEvents(baseUrl: string) {
+  return requestJson<PaperRiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+}
+
+export async function fetchOrders(baseUrl: string, exchange: string, symbol?: string) {
+  const query = symbol ? `?symbol=${encodeURIComponent(symbol)}` : "";
+  return requestJson<OrderState[]>(`${baseUrl}/orders/${encodeURIComponent(exchange)}${query}`, {}, 1);
 }
 
 export async function submitOrder(baseUrl: string, body: Record<string, unknown>) {
@@ -132,15 +223,31 @@ export async function submitOrder(baseUrl: string, body: Record<string, unknown>
   });
 }
 
-export async function cancelOrder(baseUrl: string, orderId: string) {
+export async function submitPaperOrder(baseUrl: string, body: Record<string, unknown>) {
+  return requestJson<PaperOrderResponse>(`${baseUrl}/auto/orders`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function cancelOrder(baseUrl: string, exchange: string, orderId: string) {
   return requestJson<OrderState>(
-    `${baseUrl}/orders/${encodeURIComponent(orderId)}/cancel`,
-    { method: "POST" },
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}`,
+    { method: "DELETE" },
   );
 }
 
-export async function queryOrder(baseUrl: string, orderId: string) {
+export async function queryOrder(baseUrl: string, exchange: string, orderId: string) {
   return requestJson<OrderState>(
-    `${baseUrl}/orders/${encodeURIComponent(orderId)}`,
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}`,
+  );
+}
+
+export async function fetchOrderFills(baseUrl: string, exchange: string, orderId: string) {
+  return requestJson<OrderFill[]>(
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}/fills`,
+    {},
+    1,
   );
 }

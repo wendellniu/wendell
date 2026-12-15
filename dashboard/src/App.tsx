@@ -9,20 +9,38 @@ import {
   cancelOrder,
   fetchCandles,
   fetchHealth,
+  fetchOrderFills,
   fetchOrders,
+  fetchPaperAccountSummary,
+  fetchPaperPositions,
+  fetchPaperRiskEvents,
   fetchRiskEvents,
   fetchSignals,
   fetchStrategies,
   queryOrder,
   submitOrder,
+  submitPaperOrder,
   type Candle,
   type Health,
   type OrderAction,
+  type OrderFill,
   type OrderState,
+  type PaperAccountSummary,
+  type PaperOrderResponse,
+  type PaperPosition,
+  type PaperRiskEvent,
   type RiskEvent,
   type Signal,
   type StrategyState,
 } from "./api";
+import {
+  DEFAULT_SETTINGS,
+  loadSettings,
+  normalizeBaseUrl,
+  parseList,
+  saveSettings,
+  type DashboardSettings,
+} from "./settings";
 
 type LoadState<T> =
   | { state: "loading" }
@@ -32,20 +50,10 @@ type LoadState<T> =
 
 type Side = "buy" | "sell";
 type OrderType = "limit" | "market";
-type BottomTab = "orders" | "fills" | "signals" | "risks" | "logs";
+type ExecutionMode = "paper" | "live";
+type BottomTab = "orders" | "fills" | "signals" | "risks" | "paper_positions" | "paper_risks" | "logs";
 type LogEntry = { time: string; level: "info" | "error"; message: string };
 type PendingOrder = { side: Side; type: OrderType; quantity: string; price: string };
-
-const API_BASE_URL_KEY = "quant-dashboard-api-base-url";
-const DEFAULT_API_BASE_URL = "/api/v1";
-const SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
-const INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"];
-const PAPER_BALANCE = 10000;
-
-function resolveInitialBaseUrl() {
-  const saved = localStorage.getItem(API_BASE_URL_KEY);
-  return !saved || saved === "http://127.0.0.1:8000" ? DEFAULT_API_BASE_URL : saved;
-}
 
 function formatDate(value: string) {
   return new Date(value).toLocaleString("zh-CN", { hour12: false });
@@ -94,23 +102,33 @@ function DataTable({ headings, children }: { headings: string[]; children: React
 }
 
 export default function App() {
-  const [apiBaseUrl, setApiBaseUrl] = useState(resolveInitialBaseUrl);
-  const [savedBaseUrl, setSavedBaseUrl] = useState(apiBaseUrl.trim().replace(/\/$/, ""));
+  const [settings, setSettings] = useState<DashboardSettings>(loadSettings);
+  const [showSettings, setShowSettings] = useState(false);
+  const [draftSettings, setDraftSettings] = useState<DashboardSettings>(settings);
+  const [symbolsText, setSymbolsText] = useState(settings.symbols.join(", "));
+  const [intervalsText, setIntervalsText] = useState(settings.intervals.join(", "));
   const [health, setHealth] = useState<LoadState<Health>>({ state: "loading" });
   const [candles, setCandles] = useState<LoadState<Candle[]>>({ state: "loading" });
   const [strategies, setStrategies] = useState<LoadState<StrategyState[]>>({ state: "empty" });
   const [signals, setSignals] = useState<LoadState<Signal[]>>({ state: "empty" });
   const [risks, setRisks] = useState<LoadState<RiskEvent[]>>({ state: "empty" });
   const [orders, setOrders] = useState<LoadState<OrderState[]>>({ state: "empty" });
-  const [symbol, setSymbol] = useState("BTCUSDT");
-  const [interval, setInterval] = useState("1m");
+  const [fills, setFills] = useState<LoadState<OrderFill[]>>({ state: "empty" });
+  const [paperAccount, setPaperAccount] = useState<LoadState<PaperAccountSummary>>({ state: "loading" });
+  const [paperPositions, setPaperPositions] = useState<LoadState<PaperPosition[]>>({ state: "empty" });
+  const [paperRisks, setPaperRisks] = useState<LoadState<PaperRiskEvent[]>>({ state: "empty" });
+  const [symbol, setSymbol] = useState(settings.defaultSymbol);
+  const [interval, setInterval] = useState(settings.defaultInterval);
   const [favorites, setFavorites] = useState<string[]>(["BTCUSDT", "ETHUSDT"]);
   const [side, setSide] = useState<Side>("buy");
   const [orderType, setOrderType] = useState<OrderType>("limit");
-  const [quantity, setQuantity] = useState("0.001");
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>("paper");
+  const [liveArmed, setLiveArmed] = useState(false);
+  const [quantity, setQuantity] = useState(settings.defaultQuantity);
   const [price, setPrice] = useState("");
   const [pendingOrder, setPendingOrder] = useState<PendingOrder | null>(null);
   const [order, setOrder] = useState<LoadState<OrderState>>({ state: "empty" });
+  const [paperOrder, setPaperOrder] = useState<LoadState<PaperOrderResponse>>({ state: "empty" });
   const [orderId, setOrderId] = useState("");
   const [bottomTab, setBottomTab] = useState<BottomTab>("orders");
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -127,8 +145,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(API_BASE_URL_KEY, savedBaseUrl);
-  }, [savedBaseUrl]);
+    saveSettings(settings);
+  }, [settings]);
 
   useEffect(() => {
     if (!candlesReady || !chartContainerRef.current || chartRef.current) return;
@@ -167,6 +185,53 @@ export default function App() {
     };
   }, [candlesReady]);
 
+  const loadList = useCallback(async <T,>(
+    set: (value: LoadState<T[]>) => void,
+    load: () => Promise<T[]>,
+    label: string,
+  ) => {
+    try {
+      const data = await load();
+      set(data.length ? { state: "ready", data } : { state: "empty" });
+      return data;
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      set(status === 404 ? { state: "empty", message: "当前后端未提供该接口" } : { state: "error", message: errorMessage(error) });
+      if (status !== 404) appendLog("error", `${label}加载失败：${errorMessage(error)}`);
+      return [];
+    }
+  }, [appendLog]);
+
+  const loadFills = useCallback(async (currentSettings: DashboardSettings, rows: OrderState[]) => {
+    setFills({ state: "loading" });
+    try {
+      const responses = await Promise.all(rows.slice(0, 50).map(async (row) => {
+        try {
+          return await fetchOrderFills(currentSettings.apiBaseUrl, currentSettings.exchange, row.order_id);
+        } catch (error) {
+          const status = (error as { status?: number }).status;
+          if (status === 404) return [];
+          throw error;
+        }
+      }));
+      const data = responses.flat();
+      setFills(data.length ? { state: "ready", data } : { state: "empty" });
+    } catch (error) {
+      setFills({ state: "error", message: errorMessage(error) });
+      appendLog("error", `成交加载失败：${errorMessage(error)}`);
+    }
+  }, [appendLog]);
+
+  const refreshCandles = useCallback(async (currentSettings: DashboardSettings, selectedSymbol: string, selectedInterval: string) => {
+    try {
+      const data = await fetchCandles(currentSettings.apiBaseUrl, selectedSymbol, selectedInterval, currentSettings.candleLimit);
+      setCandles(data.length ? { state: "ready", data } : { state: "empty", message: "后端未返回 K 线数据" });
+    } catch (error) {
+      setCandles({ state: "error", message: errorMessage(error) });
+      appendLog("error", `行情请求失败：${errorMessage(error)}`);
+    }
+  }, [appendLog]);
+
   useEffect(() => {
     if (candles.state !== "ready" || !candleSeriesRef.current || !volumeSeriesRef.current) return;
     const sorted = [...candles.data].sort((a, b) => new Date(a.open_time).getTime() - new Date(b.open_time).getTime());
@@ -189,13 +254,18 @@ export default function App() {
     chartRef.current?.timeScale().fitContent();
   }, [candles]);
 
-  const loadAll = useCallback(async (baseUrl: string, selectedSymbol: string, selectedInterval: string) => {
+  const loadAll = useCallback(async (currentSettings: DashboardSettings, selectedSymbol: string, selectedInterval: string) => {
+    const baseUrl = currentSettings.apiBaseUrl;
     setHealth({ state: "loading" });
     setCandles({ state: "loading" });
     setStrategies({ state: "empty" });
     setSignals({ state: "empty" });
     setRisks({ state: "empty" });
     setOrders({ state: "empty" });
+    setFills({ state: "empty" });
+    setPaperAccount({ state: "loading" });
+    setPaperPositions({ state: "empty" });
+    setPaperRisks({ state: "empty" });
     try {
       setHealth({ state: "ready", data: await fetchHealth(baseUrl) });
     } catch (error) {
@@ -203,37 +273,52 @@ export default function App() {
       appendLog("error", `健康检查失败：${errorMessage(error)}`);
     }
     try {
-      const data = await fetchCandles(baseUrl, selectedSymbol, selectedInterval);
+      const data = await fetchCandles(baseUrl, selectedSymbol, selectedInterval, currentSettings.candleLimit);
       setCandles(data.length ? { state: "ready", data } : { state: "empty", message: "后端未返回 K 线数据" });
     } catch (error) {
       setCandles({ state: "error", message: errorMessage(error) });
       appendLog("error", `行情请求失败：${errorMessage(error)}`);
     }
-    const loadList = async <T,>(
-      set: (value: LoadState<T[]>) => void,
-      load: () => Promise<T[]>,
-      label: string,
-    ) => {
-      try {
-        const data = await load();
-        set(data.length ? { state: "ready", data } : { state: "empty" });
-      } catch (error) {
-        const status = (error as { status?: number }).status;
-        set(status === 404 ? { state: "empty", message: "当前后端未提供该接口" } : { state: "error", message: errorMessage(error) });
-        appendLog("error", `${label}加载失败：${errorMessage(error)}`);
-      }
-    };
-    await Promise.all([
+    const [, , , orderRows] = await Promise.all([
       loadList(setStrategies, () => fetchStrategies(baseUrl), "策略"),
       loadList(setSignals, () => fetchSignals(baseUrl), "信号"),
       loadList(setRisks, () => fetchRiskEvents(baseUrl), "风控"),
-      loadList(setOrders, () => fetchOrders(baseUrl), "订单"),
+      loadList(setOrders, () => fetchOrders(baseUrl, currentSettings.exchange, selectedSymbol), "订单"),
+      loadList(setPaperPositions, () => fetchPaperPositions(currentSettings.paperApiBaseUrl), "Paper 持仓"),
+      loadList(setPaperRisks, () => fetchPaperRiskEvents(currentSettings.paperApiBaseUrl), "Paper 风控"),
     ]);
-  }, [appendLog]);
+    await loadFills(currentSettings, orderRows ?? []);
+    try {
+      setPaperAccount({ state: "ready", data: await fetchPaperAccountSummary(currentSettings.paperApiBaseUrl) });
+    } catch (error) {
+      setPaperAccount({ state: "error", message: errorMessage(error) });
+      appendLog("error", `Paper 账户加载失败：${errorMessage(error)}`);
+    }
+  }, [appendLog, loadFills, loadList]);
 
   useEffect(() => {
-    void loadAll(savedBaseUrl, symbol, interval);
-  }, [loadAll, savedBaseUrl, symbol, interval]);
+    void loadAll(settings, symbol, interval);
+  }, [loadAll, settings]);
+
+  useEffect(() => {
+    void refreshCandles(settings, symbol, interval);
+  }, [refreshCandles, settings, symbol, interval]);
+
+  useEffect(() => {
+    if (settings.refreshIntervalMs <= 0) return;
+    const timer = window.setInterval(() => {
+      void refreshCandles(settings, symbol, interval);
+    }, settings.refreshIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [refreshCandles, settings, symbol, interval]);
+
+  useEffect(() => {
+    if (settings.refreshIntervalMs <= 0) return;
+    const timer = window.setInterval(() => {
+      void loadAll(settings, symbol, interval);
+    }, settings.refreshIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [loadAll, settings, symbol, interval]);
 
   const latest = candles.state === "ready" ? candles.data.at(-1) : undefined;
   const previous = candles.state === "ready" ? candles.data.at(-2) : undefined;
@@ -246,13 +331,49 @@ export default function App() {
   const estimate = unitPrice * Number(quantity || 0);
   const healthText = health.state === "ready" ? `${health.data.status} · ${health.data.environment}` : health.state === "error" ? "离线" : "检测中";
   const connected = health.state === "ready";
-  const alertCount = [health, candles, strategies, signals, risks, orders, order].filter((item) => item.state === "error").length;
+  const alertCount = [health, candles, strategies, signals, risks, orders, fills, order, paperAccount, paperPositions, paperRisks].filter((item) => item.state === "error").length;
 
   const executeOrder = useCallback(async (request: PendingOrder) => {
+    if (executionMode === "paper") {
+      setPaperOrder({ state: "loading" });
+      try {
+        const response = await submitPaperOrder(settings.paperApiBaseUrl, {
+          symbol,
+          side: request.side === "buy" ? "long" : "short",
+          notional: estimate.toFixed(2),
+          leverage: "1",
+          candles: candles.state === "ready" ? candles.data.map((item) => ({
+            symbol: item.symbol,
+            interval,
+            open_time: item.open_time,
+            open: item.open,
+            high: item.high,
+            low: item.low,
+            close: item.close,
+            volume: item.volume,
+            closed: item.closed,
+          })) : [],
+        });
+        setPaperOrder({ state: "ready", data: response });
+        appendLog("info", `Paper 下单成功：${response.position.side.toUpperCase()} ${symbol} ${response.position.notional}`);
+        const [summary, positions] = await Promise.all([
+          fetchPaperAccountSummary(settings.paperApiBaseUrl),
+          fetchPaperPositions(settings.paperApiBaseUrl),
+        ]);
+        setPaperAccount({ state: "ready", data: summary });
+        setPaperPositions(positions.length ? { state: "ready", data: positions } : { state: "empty" });
+      } catch (error) {
+        setPaperOrder({ state: "error", message: errorMessage(error) });
+        appendLog("error", `Paper 下单失败：${errorMessage(error)}`);
+      } finally {
+        setPendingOrder(null);
+      }
+      return;
+    }
     setOrder({ state: "loading" });
     try {
-      const data = await submitOrder(savedBaseUrl, {
-        exchange: "binance",
+      const data = await submitOrder(settings.apiBaseUrl, {
+        exchange: settings.exchange,
         symbol,
         side: request.side,
         order_type: request.type,
@@ -267,21 +388,21 @@ export default function App() {
     } finally {
       setPendingOrder(null);
     }
-  }, [appendLog, savedBaseUrl, symbol]);
+  }, [appendLog, candles, estimate, executionMode, interval, settings.exchange, settings.apiBaseUrl, settings.paperApiBaseUrl, symbol]);
 
   const runOrderControl = useCallback(async (action: OrderAction) => {
     setOrder({ state: "loading" });
     try {
-      const data = action === "cancel" ? await cancelOrder(savedBaseUrl, orderId) : await queryOrder(savedBaseUrl, orderId);
+      const data = action === "cancel" ? await cancelOrder(settings.apiBaseUrl, settings.exchange, orderId) : await queryOrder(settings.apiBaseUrl, settings.exchange, orderId);
       setOrder({ state: "ready", data });
       appendLog("info", `订单${action === "cancel" ? "撤回" : "查询"}成功：${orderId}`);
     } catch (error) {
       setOrder({ state: "error", message: errorMessage(error) });
       appendLog("error", `订单${action === "cancel" ? "撤回" : "查询"}失败：${errorMessage(error)}`);
     }
-  }, [appendLog, orderId, savedBaseUrl]);
+  }, [appendLog, orderId, settings.exchange, settings.apiBaseUrl]);
 
-  const marketRows = SYMBOLS.map((item) => {
+  const marketRows = settings.symbols.map((item) => {
     const rows = item === symbol && candles.state === "ready" ? candles.data : [];
     const row = rows.at(-1);
     return { symbol: item, price: row ? Number(row.close) : null, favorite: favorites.includes(item) };
@@ -296,27 +417,30 @@ export default function App() {
             <span className={`h-2 w-2 rounded-full ${connected ? "bg-emerald-400" : "bg-rose-400"}`} />
             {healthText}
           </span>
-          <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Paper · 10,000.00 USDT</span>
+          {paperAccount.state === "ready" ? (
+            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">
+              Paper · {Number(paperAccount.data.balance).toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT ·
+              收益 {Number(paperAccount.data.total_return_rate).toLocaleString("zh-CN", { style: "percent", maximumFractionDigits: 2 })}
+            </span>
+          ) : (
+            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Paper · {paperAccount.state === "error" ? "离线" : "加载中"}</span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <button type="button" onClick={() => setShowAlerts((current) => !current)} className={`rounded-md px-2 py-1 text-xs ${alertCount ? "bg-amber-500/15 text-amber-300" : "bg-zinc-800 text-zinc-300"}`}>
             告警 {alertCount}
           </button>
-          <form className="flex items-center gap-2" onSubmit={(event) => {
-            event.preventDefault();
-            const next = apiBaseUrl.trim().replace(/\/$/, "");
-            setApiBaseUrl(next);
-            setSavedBaseUrl(next);
-            appendLog("info", `切换后端：${next}`);
-          }}>
-            <input aria-label="API Base URL" className="h-8 w-64 rounded-md border border-zinc-700 bg-zinc-950 px-2 text-xs" value={apiBaseUrl} onChange={(event) => setApiBaseUrl(event.target.value)} />
-            <button type="submit" className="h-8 rounded-md bg-sky-600 px-3 text-xs font-medium text-white">连接</button>
-            <button type="button" onClick={() => void loadAll(savedBaseUrl, symbol, interval)} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">刷新</button>
-          </form>
+          <button type="button" onClick={() => {
+            setDraftSettings(settings);
+            setSymbolsText(settings.symbols.join(", "));
+            setIntervalsText(settings.intervals.join(", "));
+            setShowSettings(true);
+          }} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">设置</button>
+          <button type="button" onClick={() => void refreshCandles(settings, symbol, interval)} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">刷新</button>
         </div>
         {showAlerts && (
           <div className="absolute right-3 top-12 z-30 w-80 rounded-lg border border-zinc-700 bg-zinc-900 p-3 text-xs shadow-xl">
-            {alertCount === 0 ? "当前没有请求错误。" : [health, candles, strategies, signals, risks, orders, order].map((item, index) => item.state === "error" && <p key={index} className="text-rose-300">{item.message}</p>)}
+            {alertCount === 0 ? "当前没有请求错误。" : [health, candles, strategies, signals, risks, orders, fills, order, paperAccount, paperPositions, paperRisks].map((item, index) => item.state === "error" && <p key={index} className="text-rose-300">{item.message}</p>)}
           </div>
         )}
       </header>
@@ -348,7 +472,7 @@ export default function App() {
                 <span className={changePercent >= 0 ? "text-emerald-400" : "text-rose-400"}>{changePercent >= 0 ? "+" : ""}{changePercent.toFixed(2)}%</span>
               </div>
               <div className="flex items-center gap-1">
-                {INTERVALS.map((item) => (
+                {settings.intervals.map((item) => (
                   <button key={item} type="button" onClick={() => setInterval(item)} className={`rounded px-2 py-1 text-xs ${interval === item ? "bg-sky-600 text-white" : "text-zinc-400 hover:bg-zinc-800"}`}>{item}</button>
                 ))}
               </div>
@@ -364,7 +488,7 @@ export default function App() {
 
           <section className="h-56 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/80">
             <div className="flex h-9 items-center gap-1 border-b border-zinc-800 px-2 text-xs">
-              {([["orders", "订单"], ["fills", "成交"], ["signals", "信号"], ["risks", "风险"], ["logs", "日志"]] as [BottomTab, string][]).map(([key, label]) => (
+              {([["orders", "订单"], ["fills", "成交"], ["signals", "信号"], ["risks", "风险"], ["paper_positions", "Paper 持仓"], ["paper_risks", "Paper 风控"], ["logs", "日志"]] as [BottomTab, string][]).map(([key, label]) => (
                 <button key={key} type="button" onClick={() => setBottomTab(key)} className={`rounded px-2 py-1 ${bottomTab === key ? "bg-zinc-800 text-white" : "text-zinc-400"}`}>{label}</button>
               ))}
             </div>
@@ -378,7 +502,21 @@ export default function App() {
                   ))}
                 </DataTable>
               ) : orders.state === "error" ? <p className="p-3 text-xs text-rose-300">{orders.message}</p> : <LoadBlock state={orders.state} empty={orders.state === "empty" ? orders.message : undefined} />)}
-              {bottomTab === "fills" && <LoadBlock state="empty" empty="成交接口就绪后展示" />}
+              {bottomTab === "fills" && (fills.state === "ready" ? (
+                <DataTable headings={["时间", "订单 ID", "数量", "价格", "手续费", "资产", "成交 ID"]}>
+                  {fills.data.map((item) => (
+                    <tr key={item.id}>
+                      <td className="px-3 py-2">{formatDate(item.executed_at)}</td>
+                      <td className="break-all px-3 py-2">{item.order_id}</td>
+                      <td className="px-3 py-2">{number(item.quantity)}</td>
+                      <td className="px-3 py-2">{number(item.price)}</td>
+                      <td className="px-3 py-2">{number(item.commission)}</td>
+                      <td className="px-3 py-2">{item.commission_asset ?? "—"}</td>
+                      <td className="break-all px-3 py-2">{item.exchange_trade_id ?? "—"}</td>
+                    </tr>
+                  ))}
+                </DataTable>
+              ) : fills.state === "error" ? <p className="p-3 text-xs text-rose-300">{fills.message}</p> : <LoadBlock state={fills.state} empty={fills.state === "empty" ? "当前没有成交记录" : undefined} />)}
               {bottomTab === "signals" && (signals.state === "ready" ? (
                 <DataTable headings={["时间", "策略", "交易对", "动作", "原因"]}>
                   {signals.data.map((item, index) => (
@@ -393,6 +531,39 @@ export default function App() {
                   ))}
                 </DataTable>
               ) : risks.state === "error" ? <p className="p-3 text-xs text-rose-300">{risks.message}</p> : <LoadBlock state={risks.state} empty={risks.state === "empty" ? risks.message : undefined} />)}
+              {bottomTab === "paper_positions" && (paperPositions.state === "ready" ? paperPositions.data.filter((item) => item.status === "open").length > 0 ? (
+                <DataTable headings={["交易对", "方向", "数量", "名义", "杠杆", "保证金", "开仓价", "现价", "已实现盈亏"]}>
+                  {paperPositions.data.filter((item) => item.status === "open").map((item) => (
+                    <tr key={item.position_id}>
+                      <td className="px-3 py-2">{item.symbol}</td>
+                      <td className="px-3 py-2">{item.side}</td>
+                      <td className="px-3 py-2">{number(item.quantity)}</td>
+                      <td className="px-3 py-2">{number(item.notional)}</td>
+                      <td className="px-3 py-2">{number(item.leverage)}x</td>
+                      <td className="px-3 py-2">{number(item.margin_used)}</td>
+                      <td className="px-3 py-2">{number(item.entry_price)}</td>
+                      <td className="px-3 py-2">{number(item.last_price)}</td>
+                      <td className="px-3 py-2">{number(item.realized_pnl)}</td>
+                    </tr>
+                  ))}
+                </DataTable>
+              ) : (
+                <LoadBlock state="empty" empty="当前没有开放仓位" />
+              ) : paperPositions.state === "error" ? <p className="p-3 text-xs text-rose-300">{paperPositions.message}</p> : <LoadBlock state={paperPositions.state} empty={paperPositions.state === "empty" ? paperPositions.message : undefined} />)}
+              {bottomTab === "paper_risks" && (paperRisks.state === "ready" ? (
+                <DataTable headings={["时间", "动作", "交易对", "结果", "原因", "延迟"]}>
+                  {paperRisks.data.map((item) => (
+                    <tr key={item.request_id}>
+                      <td className="px-3 py-2">{formatDate(item.created_at)}</td>
+                      <td className="px-3 py-2">{item.action}</td>
+                      <td className="px-3 py-2">{item.symbol}</td>
+                      <td className="px-3 py-2">{item.accepted ? "通过" : "拒绝"}</td>
+                      <td className="px-3 py-2">{item.reason ?? "—"}</td>
+                      <td className="px-3 py-2">{item.latency_ms.toFixed(3)}ms</td>
+                    </tr>
+                  ))}
+                </DataTable>
+              ) : paperRisks.state === "error" ? <p className="p-3 text-xs text-rose-300">{paperRisks.message}</p> : <LoadBlock state={paperRisks.state} empty={paperRisks.state === "empty" ? paperRisks.message : undefined} />)}
               {bottomTab === "logs" && (
                 <div className="p-2 font-mono text-xs">
                   {logs.length === 0 ? <p className="py-6 text-center text-zinc-500">暂无日志</p> : logs.map((entry, index) => (
@@ -404,9 +575,25 @@ export default function App() {
           </section>
         </div>
 
-        <div className="grid min-h-0 grid-rows-[auto_auto_minmax(0,1fr)] gap-2">
+        <div className="grid min-h-0 grid-rows-[auto_auto_auto_minmax(0,1fr)] gap-2">
           <Card title="下单">
             <div className="grid grid-cols-2 gap-2 p-3">
+              {(["paper", "live"] as ExecutionMode[]).map((item) => (
+                <button key={item} type="button" disabled={item === "live" && !liveArmed} onClick={() => setExecutionMode(item)} className={`h-7 rounded text-xs ${executionMode === item ? (item === "paper" ? "bg-emerald-600 text-white" : "bg-rose-600 text-white") : "bg-zinc-800 text-zinc-400 disabled:opacity-50"}`}>{item === "paper" ? "Paper" : "实盘"}</button>
+              ))}
+              <label className="col-span-2 flex items-center gap-2 text-xs text-zinc-400">
+                <input type="checkbox" checked={liveArmed} onChange={(event) => {
+                  setLiveArmed(event.target.checked);
+                  if (!event.target.checked) setExecutionMode("paper");
+                }} />
+                显式开启实盘（默认关闭）
+              </label>
+              {executionMode === "paper" && (
+                <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">Paper 模式：默认锁定，按名义金额模拟。</p>
+              )}
+              {executionMode === "live" && (
+                <p className="col-span-2 rounded bg-rose-500/10 px-2 py-1 text-xs text-rose-300">实盘模式已显式开启，请核对价格与数量。</p>
+              )}
               {(["buy", "sell"] as Side[]).map((item) => (
                 <button key={item} type="button" onClick={() => setSide(item)} className={`h-8 rounded text-sm font-medium ${side === item ? (item === "buy" ? "bg-emerald-600 text-white" : "bg-rose-600 text-white") : "bg-zinc-800 text-zinc-400"}`}>{item === "buy" ? "买入" : "卖出"}</button>
               ))}
@@ -423,12 +610,20 @@ export default function App() {
               </label>
               <div className="col-span-2 grid grid-cols-4 gap-1">
                 {[0.1, 0.25, 0.5, 1].map((ratio) => (
-                  <button key={ratio} type="button" className="h-7 rounded bg-zinc-800 text-xs" onClick={() => setQuantity(((PAPER_BALANCE * ratio) / Math.max(unitPrice || Number(latest?.close || 1), Number.EPSILON)).toFixed(4))}>{ratio * 100}%</button>
+                  <button key={ratio} type="button" className="h-7 rounded bg-zinc-800 text-xs" onClick={() => setQuantity(((settings.paperBalance * ratio) / Math.max(unitPrice || Number(latest?.close || 1), Number.EPSILON)).toFixed(4))}>{ratio * 100}%</button>
                 ))}
               </div>
               <p className="col-span-2 text-xs text-zinc-400">预估金额：<span className="text-zinc-200">{estimate.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT</span></p>
-              <button type="button" className={`col-span-2 h-9 rounded text-sm font-semibold ${side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} onClick={() => setPendingOrder({ side, type: orderType, quantity, price })}>确认 {side === "buy" ? "买入" : "卖出"}</button>
-              {order.state === "ready" && <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">订单 {order.data.status} · {order.data.order_id}</p>}
+              <button type="button" className={`col-span-2 h-9 rounded text-sm font-semibold ${side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} onClick={() => setPendingOrder({ side, type: orderType, quantity, price })}>确认 {executionMode === "paper" ? "Paper" : "实盘"} {side === "buy" ? "买入" : "卖出"}</button>
+              {executionMode === "paper" && paperOrder.state === "ready" && (
+                <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">
+                  Paper 仓位 {paperOrder.data.position.position_id.slice(0, 8)} · {paperOrder.data.position.side} · {paperOrder.data.position.notional} USDT
+                </p>
+              )}
+              {executionMode === "paper" && paperOrder.state === "error" && (
+                <p className="col-span-2 rounded bg-rose-500/10 px-2 py-1 text-xs text-rose-300">{paperOrder.message}</p>
+              )}
+              {executionMode === "live" && order.state === "ready" && <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">订单 {order.data.status} · {order.data.order_id}</p>}
               {order.state === "error" && <p className="col-span-2 rounded bg-rose-500/10 px-2 py-1 text-xs text-rose-300">{order.message}</p>}
             </div>
           </Card>
@@ -452,6 +647,14 @@ export default function App() {
               )) : strategies.state === "error" ? <p className="p-3 text-xs text-rose-300">{strategies.message}</p> : <LoadBlock state={strategies.state} empty={strategies.state === "empty" ? strategies.message : undefined} />}
             </div>
           </Card>
+
+          <Card title="执行风控">
+            <div className="space-y-1 p-3 text-xs text-zinc-400">
+              <p>硬性止损 · 分批止盈 · 部分或全部平仓。</p>
+              <p>单笔上限 {settings.notionalCapUsd} USD · 最大 {settings.maxOpenPositions} 仓 · 限频 {settings.rateLimitPerMinute} 次/分钟。</p>
+              <p>限频执行 · 专用 API Key · 降低封号 / 封 IP 风险。</p>
+            </div>
+          </Card>
         </div>
       </main>
 
@@ -466,10 +669,104 @@ export default function App() {
               <div className="flex justify-between"><dt>价格</dt><dd>{pendingOrder.type === "limit" ? pendingOrder.price || "—" : "市价"}</dd></div>
               <div className="flex justify-between"><dt>预估</dt><dd>{estimate.toFixed(2)} USDT</dd></div>
             </dl>
-            <p className="mt-3 rounded bg-amber-500/10 px-2 py-1 text-xs text-amber-300">订单将提交到当前后端环境，请核对后再确认。</p>
+            <p className={`mt-3 rounded px-2 py-1 text-xs ${executionMode === "paper" ? "bg-emerald-500/10 text-emerald-300" : "bg-rose-500/10 text-rose-300"}`}>
+              {executionMode === "paper" ? "Paper 模式：使用模拟账户，不发送交易所实盘请求。" : "实盘模式：将发送真实交易所请求，请再次确认。"}
+            </p>
             <div className="mt-4 grid grid-cols-2 gap-2">
               <button type="button" className="h-8 rounded bg-zinc-800 text-sm" onClick={() => setPendingOrder(null)}>取消</button>
-              <button type="button" className={`h-8 rounded text-sm text-white ${pendingOrder.side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} disabled={order.state === "loading"} onClick={() => void executeOrder(pendingOrder)}>{order.state === "loading" ? "提交中" : "确认下单"}</button>
+              <button type="button" className={`h-8 rounded text-sm text-white ${pendingOrder.side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} disabled={executionMode === "paper" ? paperOrder.state === "loading" : order.state === "loading"} onClick={() => void executeOrder(pendingOrder)}>{executionMode === "paper" ? (paperOrder.state === "loading" ? "提交中" : "确认下单") : (order.state === "loading" ? "提交中" : "确认下单")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showSettings && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true">
+          <div className="max-h-[90vh] w-[720px] overflow-auto rounded-lg border border-zinc-700 bg-zinc-900 p-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">前端配置</h2>
+              <button type="button" className="rounded bg-zinc-800 px-2 py-1 text-xs" onClick={() => setShowSettings(false)}>关闭</button>
+            </div>
+            <div className="mt-4 grid grid-cols-2 gap-3 text-xs">
+              <label className="col-span-2 text-zinc-400">
+                <span className="mb-1 block">主后端 API</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.apiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, apiBaseUrl: event.target.value })} />
+              </label>
+              <label className="col-span-2 text-zinc-400">
+                <span className="mb-1 block">Paper 后端 API</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.paperApiBaseUrl} onChange={(event) => setDraftSettings({ ...draftSettings, paperApiBaseUrl: event.target.value })} />
+              </label>
+              <label className="col-span-2 text-zinc-400">
+                <span className="mb-1 block">交易对列表（逗号分隔）</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={symbolsText} onChange={(event) => setSymbolsText(event.target.value)} />
+              </label>
+              <label className="col-span-2 text-zinc-400">
+                <span className="mb-1 block">K 线周期列表（逗号分隔）</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={intervalsText} onChange={(event) => setIntervalsText(event.target.value)} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">默认交易对</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultSymbol} onChange={(event) => setDraftSettings({ ...draftSettings, defaultSymbol: event.target.value })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">默认周期</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultInterval} onChange={(event) => setDraftSettings({ ...draftSettings, defaultInterval: event.target.value })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">默认数量</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.defaultQuantity} onChange={(event) => setDraftSettings({ ...draftSettings, defaultQuantity: event.target.value })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">Paper 资金</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.paperBalance} onChange={(event) => setDraftSettings({ ...draftSettings, paperBalance: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">交易所</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.exchange} onChange={(event) => setDraftSettings({ ...draftSettings, exchange: event.target.value })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">K 线数量</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.candleLimit} onChange={(event) => setDraftSettings({ ...draftSettings, candleLimit: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">刷新间隔（ms，0 关闭）</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.refreshIntervalMs} onChange={(event) => setDraftSettings({ ...draftSettings, refreshIntervalMs: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">单笔名义上限（USD）</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.notionalCapUsd} onChange={(event) => setDraftSettings({ ...draftSettings, notionalCapUsd: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">最大同时仓位</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.maxOpenPositions} onChange={(event) => setDraftSettings({ ...draftSettings, maxOpenPositions: Number(event.target.value) })} />
+              </label>
+              <label className="text-zinc-400">
+                <span className="mb-1 block">频率限制（次 / 分钟）</span>
+                <input type="number" className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2" value={draftSettings.rateLimitPerMinute} onChange={(event) => setDraftSettings({ ...draftSettings, rateLimitPerMinute: Number(event.target.value) })} />
+              </label>
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" className="h-8 rounded bg-zinc-800 px-3 text-xs" onClick={() => {
+                setDraftSettings(DEFAULT_SETTINGS);
+                setSymbolsText(DEFAULT_SETTINGS.symbols.join(", "));
+                setIntervalsText(DEFAULT_SETTINGS.intervals.join(", "));
+              }}>恢复默认</button>
+              <button type="button" className="h-8 rounded bg-sky-600 px-3 text-xs font-medium text-white" onClick={() => {
+                const symbols = parseList(symbolsText);
+                const intervals = parseList(intervalsText);
+                const next = {
+                  ...draftSettings,
+                  symbols: symbols.length ? symbols : DEFAULT_SETTINGS.symbols,
+                  intervals: intervals.length ? intervals : DEFAULT_SETTINGS.intervals,
+                  apiBaseUrl: normalizeBaseUrl(draftSettings.apiBaseUrl) || DEFAULT_SETTINGS.apiBaseUrl,
+                  paperApiBaseUrl: normalizeBaseUrl(draftSettings.paperApiBaseUrl) || DEFAULT_SETTINGS.paperApiBaseUrl,
+                };
+                setSettings(next);
+                setSymbolsText(next.symbols.join(", "));
+                setIntervalsText(next.intervals.join(", "));
+                setShowSettings(false);
+                appendLog("info", `配置已保存：主后端 ${next.apiBaseUrl} · Paper ${next.paperApiBaseUrl}`);
+              }}>保存并连接</button>
             </div>
           </div>
         </div>
