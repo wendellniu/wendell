@@ -125,11 +125,79 @@ class MyStrategy(Strategy):
 Then `engine.create("my_strategy")`, `engine.start("my_strategy")`, and
 `engine.run("my_strategy", StrategyInput(...))`.
 
-### Backtest integration
+## Backtest system
 
-`BacktestStrategyAdapter(engine, "trend_following").run(candles, "BTCUSDT")`
-drives the strategy through the identical `engine.run` path and returns the
-same standardized signals; the backtest module (EURO-11) consumes them directly.
+The backtester lives in `app/backtest/` and drives strategies through the same
+`StrategyEngine.run` call live trading uses, so a strategy is never written in
+two variants. Signals from a completed bar are filled at the **next bar's open**,
+so results contain no look-ahead bias.
 
-> Note: signals are suggestions only. Every order path must still pass risk
-> checks in the risk module (EURO-8) before execution.
+```text
+app/backtest/
+  models.py     # BacktestConfig / BacktestResult / metrics / trade records
+  fees.py       # deterministic flat-bps fee and fixed-bps slippage models
+  matching.py   # market + limit fill simulation, simulated position/ledger
+  metrics.py    # return, max drawdown, Sharpe/Sortino, win rate, profit factor
+  engine.py     # the backtest driver (strategy -> fills -> equity curve)
+  store.py      # result persistence + side-by-side comparison
+  sweep.py      # parameter grid search and ranking
+  api.py        # FastAPI router for running/querying backtests
+```
+
+### Python usage
+
+```python
+from app.backtest import BacktestEngine, BacktestConfig
+from app.domain.models import Candle  # your historical OHLCV series
+
+engine = BacktestEngine()
+result = engine.run(
+    BacktestConfig(strategy_name="trend_following", symbol="BTCUSDT",
+                   initial_capital=10_000, fee_bps=10, slippage_bps=5),
+    candles,
+)
+print(result.metrics.total_return, result.metrics.max_drawdown, result.metrics.sharpe_ratio)
+```
+
+A run is fully reproducible: the `run_id` is a hash of the config and candles,
+and the same inputs always produce byte-identical metrics, trades and equity
+curve (wall-clock time is never part of the result). Results are saved through
+the store; the default `JsonFileBacktestStore` appends to the path named by
+`BACKTEST_RESULTS_PATH` (default `.data/backtest_results.jsonl`), so they
+survive a restart. Use `InMemoryBacktestStore()` when a process-local store is
+preferable.
+
+### Parameter sweep and comparison
+
+```python
+from app.backtest.sweep import run_sweep, compare
+results = run_sweep(
+    engine, BacktestConfig("trend_following", "BTCUSDT"), candles,
+    param_grid={"fast_period": [5, 9], "slow_period": [20, 21]},
+    rank_by="sharpe_ratio",   # max_drawdown ranks lowest-is-best
+)
+print(compare(results)["best_by_metric"])
+```
+
+### HTTP API
+
+Mounted at `/api/v1` by `app/main.py` (POST bodies carry the candle series):
+
+- `POST /backtests/run` — run one backtest, return metrics, trades and equity curve.
+- `POST /backtests/sweep` — run a parameter grid and return ranked results + comparison.
+- `POST /backtests/compare` — compare stored runs by `run_ids`.
+- `GET /backtests` — list stored runs.
+- `GET /backtests/{run_id}` — fetch one stored result.
+- `GET /backtests/health` — module health check.
+
+`GET /health` reports overall service status. Results include a numeric equity
+curve and metrics that the dashboard can render directly.
+
+```bash
+uv run pytest            # 46 tests: strategy engine + backtest module
+uv run uvicorn app.main:app --reload
+```
+
+> Note: strategy output is a *suggestion*. Any live order path must still pass
+> the risk module (EURO-8) before execution; the backtester never touches live
+> orders.
