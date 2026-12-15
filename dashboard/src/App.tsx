@@ -12,6 +12,7 @@ import {
   fetchOrderFills,
   fetchOrders,
   fetchPaperAccountSummary,
+  fetchLiveAccountSummary,
   fetchPaperPositions,
   fetchPaperRiskEvents,
   fetchCredentialStatus,
@@ -34,6 +35,7 @@ import {
   type OrderFill,
   type OrderState,
   type PaperAccountSummary,
+  type LiveAccountSummary,
   type PaperOrderResponse,
   type PaperPosition,
   type PaperRiskEvent,
@@ -128,6 +130,7 @@ export default function App() {
   const [orders, setOrders] = useState<LoadState<OrderState[]>>({ state: "empty" });
   const [fills, setFills] = useState<LoadState<OrderFill[]>>({ state: "empty" });
   const [paperAccount, setPaperAccount] = useState<LoadState<PaperAccountSummary>>({ state: "loading" });
+  const [liveAccount, setLiveAccount] = useState<LoadState<LiveAccountSummary>>({ state: "empty" });
   const [paperPositions, setPaperPositions] = useState<LoadState<PaperPosition[]>>({ state: "empty" });
   const [paperRisks, setPaperRisks] = useState<LoadState<PaperRiskEvent[]>>({ state: "empty" });
   const [symbol, setSymbol] = useState(settings.defaultSymbol);
@@ -168,6 +171,7 @@ export default function App() {
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const fitKeyRef = useRef("");
   const candlesReady = candles.state === "ready";
 
   const appendLog = useCallback((level: LogEntry["level"], message: string) => {
@@ -285,21 +289,32 @@ export default function App() {
         color: Number(item.close) >= Number(item.open) ? "#10b98166" : "#ef444466",
       })),
     );
-    chartRef.current?.timeScale().fitContent();
-  }, [candles]);
+    const fitKey = `${symbol}-${interval}`;
+    if (fitKeyRef.current !== fitKey) {
+      chartRef.current?.timeScale().fitContent();
+      fitKeyRef.current = fitKey;
+    }
+  }, [candles, interval, symbol]);
 
-  const loadAll = useCallback(async (currentSettings: DashboardSettings, selectedSymbol: string, selectedInterval: string) => {
+  const loadAll = useCallback(async (
+    currentSettings: DashboardSettings,
+    selectedSymbol: string,
+    selectedInterval: string,
+    preserve = false,
+  ) => {
     const baseUrl = currentSettings.apiBaseUrl;
-    setHealth({ state: "loading" });
-    setCandles({ state: "loading" });
-    setStrategies({ state: "empty" });
-    setSignals({ state: "empty" });
-    setRisks({ state: "empty" });
-    setOrders({ state: "empty" });
-    setFills({ state: "empty" });
-    setPaperAccount({ state: "loading" });
-    setPaperPositions({ state: "empty" });
-    setPaperRisks({ state: "empty" });
+    if (!preserve) {
+      setHealth({ state: "loading" });
+      setCandles({ state: "loading" });
+      setStrategies({ state: "empty" });
+      setSignals({ state: "empty" });
+      setRisks({ state: "empty" });
+      setOrders({ state: "empty" });
+      setFills({ state: "empty" });
+      setPaperAccount({ state: "loading" });
+      setPaperPositions({ state: "empty" });
+      setPaperRisks({ state: "empty" });
+    }
     try {
       setHealth({ state: "ready", data: await fetchHealth(baseUrl) });
     } catch (error) {
@@ -348,6 +363,31 @@ export default function App() {
   }, [appendLog, settings.apiBaseUrl]);
 
   useEffect(() => {
+    let cancelled = false;
+    const loadLiveAccount = async () => {
+      try {
+        const data = await fetchLiveAccountSummary(settings.apiBaseUrl);
+        if (!cancelled) setLiveAccount({ state: "ready", data });
+      } catch (error) {
+        if (!cancelled) setLiveAccount({ state: "error", message: errorMessage(error) });
+      }
+    };
+    void loadLiveAccount();
+    if (settings.refreshIntervalMs <= 0) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(() => {
+      void loadLiveAccount();
+    }, settings.refreshIntervalMs);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [settings.apiBaseUrl, settings.refreshIntervalMs]);
+
+  useEffect(() => {
     void (async () => {
       try {
         setLLMProviders(await fetchLLMProviders(settings.apiBaseUrl));
@@ -384,7 +424,7 @@ export default function App() {
   useEffect(() => {
     if (settings.refreshIntervalMs <= 0) return;
     const timer = window.setInterval(() => {
-      void loadAll(settings, symbol, interval);
+      void loadAll(settings, symbol, interval, true);
     }, settings.refreshIntervalMs);
     return () => window.clearInterval(timer);
   }, [loadAll, settings, symbol, interval]);
@@ -404,6 +444,10 @@ export default function App() {
   const healthText = health.state === "ready" ? `${health.data.status} · ${health.data.environment}` : health.state === "error" ? "离线" : "检测中";
   const connected = health.state === "ready";
   const alertCount = [health, candles, strategies, signals, risks, orders, fills, order, paperAccount, paperPositions, paperRisks].filter((item) => item.state === "error").length;
+  const liveReturnRate = liveAccount.state === "ready" ? Number(liveAccount.data.unrealized_return_rate) : 0;
+  const liveReturnText = liveAccount.state === "ready"
+    ? `${liveReturnRate >= 0 ? "+" : ""}${(liveReturnRate * 100).toFixed(2)}%`
+    : "—";
 
   const executeOrder = useCallback(async (request: PendingOrder) => {
     if (executionMode === "paper") {
@@ -520,6 +564,14 @@ export default function App() {
             </span>
           ) : (
             <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Paper · {paperAccount.state === "error" ? "离线" : "加载中"}</span>
+          )}
+          {liveAccount.state === "ready" ? (
+            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">
+              Live · {Number(liveAccount.data.wallet_balance).toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT ·
+              收益 {liveReturnText}
+            </span>
+          ) : (
+            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Live · 未配置凭据</span>
           )}
         </div>
         <div className="flex items-center gap-2">

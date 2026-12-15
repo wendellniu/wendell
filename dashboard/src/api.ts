@@ -74,6 +74,16 @@ export type PaperAccountSummary = {
   initial_balance: string;
 };
 
+export type LiveAccountSummary = {
+  wallet_balance: string;
+  unrealized_pnl: string;
+  margin_balance: string;
+  available_balance: string;
+  initial_margin: string;
+  maintenance_margin: string;
+  unrealized_return_rate: string;
+};
+
 export type PaperPosition = {
   position_id: string;
   symbol: string;
@@ -206,6 +216,10 @@ export async function fetchRiskEvents(baseUrl: string) {
 
 export async function fetchPaperAccountSummary(baseUrl: string) {
   return requestJson<PaperAccountSummary>(`${baseUrl}/account/summary`, {}, 1);
+}
+
+export async function fetchLiveAccountSummary(baseUrl: string) {
+  return requestJson<LiveAccountSummary>(`${healthPath(baseUrl)}/api/v1/live/account/summary`, {}, 0);
 }
 
 export async function fetchPaperPositions(baseUrl: string) {
