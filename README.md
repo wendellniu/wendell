@@ -72,6 +72,18 @@ npm run build
 
 By default `MARKET_ADAPTER=mock` produces deterministic synthetic data and both stores are in-memory, so the full pull → write → query flow runs with **no exchange credentials, PostgreSQL or Redis**. Set `MARKET_ADAPTER=binance` / `okx` and `DATABASE_URL` / `REDIS_URL` to use live exchange adapters and persistent storage. All exchange interaction is confined to `app/market/adapter.py`; rate limiting, retries, WS reconnection and error translation are built in. Run the test suite with `uv run pytest`.
 
+## Order execution
+
+The execution module in `app/trading/` keeps business code isolated from exchange SDKs:
+
+- `OrderRequest`, `Order`, `Fill`, and `OrderEvent` define the normalized order lifecycle.
+- `BinanceOrderAdapter` and `OkxOrderAdapter` use an injected signed HTTP client; credentials are supplied only by the caller or environment/secrets.
+- `MockOrderAdapter` provides deterministic paper/test paths without network access.
+- `OrderExecutionService` validates requests, derives deterministic client order IDs, suppresses duplicate idempotency keys, retries transient submissions, records fills and cancellations, reconciles active orders, and appends an ordered audit log.
+- Add an async listener with `service.subscribe(async_listener)` to feed strategy engines or dashboard event consumers.
+
+Run execution tests with `uv run pytest tests/test_order_execution.py`.
+
 ## Extension conventions
 
 - Market data, strategy, execution, and risk integrations implement the abstract classes in `app/domain/interfaces.py`.

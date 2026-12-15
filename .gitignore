@@ -10,3 +10,5 @@ node_modules/
 *.local
 .data/
 dashboard/dist/
+.mypy_cache/
+.ruff_cache/

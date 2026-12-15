@@ -1,7 +1,7 @@
 [project]
 name = "quant-platform-backend"
 version = "0.1.0"
-description = "Exchange adapters and market data services for the crypto quant trading platform"
+description = "Cryptocurrency quantitative trading platform backend"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.8",
@@ -33,3 +33,5 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["."]
+[tool.ruff.lint.per-file-ignores]
+"app/trading/service.py" = ["BLE001"]
