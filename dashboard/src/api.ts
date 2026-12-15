@@ -75,6 +75,8 @@ export type PaperAccountSummary = {
 };
 
 export type LiveAccountSummary = {
+  configured: boolean;
+  reason?: string;
   wallet_balance: string;
   unrealized_pnl: string;
   margin_balance: string;

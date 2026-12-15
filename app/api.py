@@ -369,6 +369,22 @@ async def orders(exchange: str, symbol: str | None = None) -> list[dict[str, Any
     return []
 
 
+@api_router.get("/live/account/summary")
+async def live_account_summary() -> dict[str, Any]:
+    reason = "Live 自动交易未启用" if settings.live_auto_trading_enabled else "Live 手动交易未启用"
+    return {
+        "configured": False,
+        "reason": reason,
+        "wallet_balance": "0.00000000",
+        "unrealized_pnl": "0.00000000",
+        "margin_balance": "0.00000000",
+        "available_balance": "0.00000000",
+        "initial_margin": "0.00000000",
+        "maintenance_margin": "0.00000000",
+        "unrealized_return_rate": "0.00000000",
+    }
+
+
 @api_router.post("/orders")
 async def submit_manual_order(body: dict[str, Any]) -> dict[str, Any]:
     if not settings.live_trading_enabled:

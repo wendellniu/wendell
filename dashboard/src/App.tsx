@@ -76,7 +76,10 @@ type LogEntry = { time: string; level: "info" | "error"; message: string };
 type PendingOrder = { side: Side; type: OrderType; quantity: string; price: string };
 
 function formatDate(value: string) {
-  return new Date(value).toLocaleString("zh-CN", { hour12: false });
+  const parsed = /^\d+$/.test(value) ? new Date(Number(value)) : new Date(value);
+  return Number.isNaN(parsed.getTime())
+    ? "—"
+    : parsed.toLocaleString("zh-CN", { hour12: false });
 }
 
 function number(value: string | null | undefined) {
@@ -167,7 +170,9 @@ function AccountBar({
   const livePnl = live.state === "ready" ? Number(live.data.unrealized_pnl) : 0;
   const liveReturnTone = live.state === "ready" && liveReturn > 0 ? "positive" : live.state === "ready" && liveReturn < 0 ? "negative" : "default";
   const paperReturnTone = paper.state === "ready" && paperReturn > 0 ? "positive" : paper.state === "ready" && paperReturn < 0 ? "negative" : "default";
-  const liveHint = live.state === "ready"
+  const liveHint = live.state === "ready" && !live.data.configured
+    ? live.data.reason ?? "Live 已禁用"
+    : live.state === "ready"
     ? "USDT · 实时刷新"
     : live.state === "error" && live.message.includes("credentials")
       ? "未配置凭据"
@@ -376,10 +381,10 @@ export default function App() {
 
   useEffect(() => {
     if (candles.state !== "ready" || !candleSeriesRef.current || !volumeSeriesRef.current) return;
-    const sorted = [...candles.data].sort((a, b) => new Date(a.open_time).getTime() - new Date(b.open_time).getTime());
+    const sorted = [...candles.data].sort((a, b) => Number(a.open_time) - Number(b.open_time));
     candleSeriesRef.current.setData(
       sorted.map((item) => ({
-        time: (new Date(item.open_time).getTime() / 1000) as UTCTimestamp,
+        time: (Number(item.open_time) / 1000) as UTCTimestamp,
         open: Number(item.open),
         high: Number(item.high),
         low: Number(item.low),
@@ -388,7 +393,7 @@ export default function App() {
     );
     volumeSeriesRef.current.setData(
       sorted.map((item) => ({
-        time: (new Date(item.open_time).getTime() / 1000) as UTCTimestamp,
+        time: (Number(item.open_time) / 1000) as UTCTimestamp,
         value: Number(item.volume),
         color: Number(item.close) >= Number(item.open) ? "#10b98166" : "#ef444466",
       })),
@@ -549,7 +554,7 @@ export default function App() {
   }, [loadAll, settings, symbol, interval]);
 
   const selectedCandle = candles.state === "ready" && selectedCandleTime !== null
-    ? candles.data.find((item) => Math.floor(new Date(item.open_time).getTime() / 1000) === selectedCandleTime) ?? null
+    ? candles.data.find((item) => Math.floor(Number(item.open_time) / 1000) === selectedCandleTime) ?? null
     : null;
   const latest = candles.state === "ready" ? candles.data.at(-1) : undefined;
   const previous = candles.state === "ready" ? candles.data.at(-2) : undefined;
