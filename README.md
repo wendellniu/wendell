@@ -84,6 +84,31 @@ The execution module in `app/trading/` keeps business code isolated from exchang
 
 Run execution tests with `uv run pytest tests/test_order_execution.py`.
 
+## Paper contract trading
+
+The built-in paper trading service is the only supported automatic trading mode. Run:
+
+```bash
+uv run uvicorn app.main:app --reload
+```
+
+Key endpoints:
+
+- `POST /api/v1/auto/evaluate` — returns direction, score, confidence, reasons, factors, and recommended amount.
+- `POST /api/v1/auto/orders` — opens a paper long/short after risk checks.
+- `POST /api/v1/auto/positions/{position_id}/close` — supports partial and full closes.
+- `GET /api/v1/account/summary` — balance, margin, unrealized/realized PnL, and cumulative return.
+- `GET /api/v1/auto/positions`, `GET /api/v1/auto/decisions`, `GET /api/v1/auto/trades`
+- `GET /api/v1/risk/events`, `GET /api/v1/metrics/latency`, `POST /api/v1/risk/kill-switch`
+
+Hard limits:
+
+- Paper-only automatic mode; live trading requires a separately reviewed execution adapter and dedicated credentials.
+- Maximum order notional: `50 USD`, regardless of leverage.
+- Maximum concurrent open positions: `2`.
+- Opening is rejected for stale/missing candles, low confidence, blacklisted symbols, risk limits, or an enabled kill switch.
+- Every open/close decision records risk and latency data. Exchange RTT can be supplied as `exchange_rtt_ms`.
+
 ## Extension conventions
 
 - Market data, strategy, execution, and risk integrations implement the abstract classes in `app/domain/interfaces.py`.
