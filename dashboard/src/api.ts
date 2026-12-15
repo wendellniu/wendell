@@ -21,7 +21,85 @@ export type OrderState = {
   reason: string | null;
 };
 
+export type OrderFill = {
+  id: string;
+  order_id: string;
+  exchange_trade_id: string | null;
+  quantity: string;
+  price: string;
+  commission: string;
+  commission_asset: string | null;
+  executed_at: string;
+};
+
 export type OrderAction = "submit" | "cancel" | "query";
+
+export type StrategyState = {
+  id: string;
+  name: string;
+  status: string;
+  symbol: string;
+  parameters: Record<string, string | number | boolean>;
+};
+
+export type Signal = {
+  strategy_id: string;
+  symbol: string;
+  side: string;
+  action: string;
+  created_at: string;
+  reason: string;
+};
+
+export type RiskEvent = {
+  id: string;
+  level: string;
+  rule: string;
+  message: string;
+  created_at: string;
+};
+
+export type PaperAccountSummary = {
+  balance: string;
+  used_margin: string;
+  unrealized_pnl: string;
+  realized_pnl: string;
+  total_return_rate: string;
+  open_positions: number;
+  initial_balance: string;
+};
+
+export type PaperPosition = {
+  position_id: string;
+  symbol: string;
+  side: string;
+  entry_price: string;
+  quantity: string;
+  notional: string;
+  leverage: string;
+  margin_used: string;
+  opened_at: string;
+  status: string;
+  realized_pnl: string;
+  fees_paid: string;
+  slippage_cost: string;
+  last_price: string;
+};
+
+export type PaperRiskEvent = {
+  request_id: string;
+  action: string;
+  symbol: string;
+  accepted: boolean;
+  reason: string | null;
+  latency_ms: number;
+  created_at: string;
+};
+
+export type PaperOrderResponse = {
+  signal: Record<string, unknown>;
+  position: PaperPosition;
+};
 
 export class ApiError extends Error {
   readonly status: number;
@@ -32,48 +110,144 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
+function healthPath(baseUrl: string) {
+  return baseUrl.replace(/\/api\/v1\/?$/, "") || "";
+}
+
+async function requestJson<T>(
+  url: string,
+  init: RequestInit = {},
+  retries = 0,
+): Promise<T> {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(8000),
+      });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    const message =
-      typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`;
+    const detail = body?.detail;
+    const message = typeof detail === "string"
+      ? detail
+      : typeof detail?.reason === "string"
+        ? detail.reason
+        : `HTTP ${response.status}`;
     throw new ApiError(message, response.status);
   }
-  return (await response.json()) as T;
+      return (await response.json()) as T;
+    } catch (error) {
+      const retriable = retries > attempt && !(error instanceof ApiError);
+      if (!retriable) {
+        throw error instanceof ApiError
+          ? error
+          : new ApiError("后端连接失败，请确认服务已启动", 0);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+  }
+  throw new ApiError("后端连接失败，请确认服务已启动", 0);
 }
 
 export async function fetchHealth(baseUrl: string) {
-  return requestJson<Health>(`${baseUrl}/health`);
+  return requestJson<Health>(`${healthPath(baseUrl)}/health`, {}, 1);
 }
 
 export async function fetchCandles(
   baseUrl: string,
   symbol: string,
   interval: string,
+  limit = 180,
 ) {
   return requestJson<Candle[]>(
-    `${baseUrl}/api/v1/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=50`,
+    `${baseUrl}/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}`,
+    {},
+    1,
   );
 }
 
+export async function fetchStrategies(baseUrl: string) {
+  return requestJson<StrategyState[]>(`${baseUrl}/strategies`, {}, 1);
+}
+
+export async function fetchSignals(baseUrl: string) {
+  const strategies = await fetchStrategies(baseUrl);
+  const responses = await Promise.all(strategies.map(async (strategy) => {
+    try {
+      return await requestJson<Signal[]>(
+        `${baseUrl}/strategies/${strategy.id}/signals?limit=50`,
+        {},
+        1,
+      );
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      if (status === 404) return [];
+      throw error;
+    }
+  }));
+  return responses.flat();
+}
+
+export async function fetchRiskEvents(baseUrl: string) {
+  try {
+    return await requestJson<RiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    if (status === 404) return [];
+    throw error;
+  }
+}
+
+export async function fetchPaperAccountSummary(baseUrl: string) {
+  return requestJson<PaperAccountSummary>(`${baseUrl}/account/summary`, {}, 1);
+}
+
+export async function fetchPaperPositions(baseUrl: string) {
+  return requestJson<PaperPosition[]>(`${baseUrl}/auto/positions`, {}, 1);
+}
+
+export async function fetchPaperRiskEvents(baseUrl: string) {
+  return requestJson<PaperRiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+}
+
+export async function fetchOrders(baseUrl: string, exchange: string, symbol?: string) {
+  const query = symbol ? `?symbol=${encodeURIComponent(symbol)}` : "";
+  return requestJson<OrderState[]>(`${baseUrl}/orders/${encodeURIComponent(exchange)}${query}`, {}, 1);
+}
+
 export async function submitOrder(baseUrl: string, body: Record<string, unknown>) {
-  return requestJson<OrderState>(`${baseUrl}/api/v1/orders`, {
+  return requestJson<OrderState>(`${baseUrl}/orders`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
 }
 
-export async function cancelOrder(baseUrl: string, orderId: string) {
+export async function submitPaperOrder(baseUrl: string, body: Record<string, unknown>) {
+  return requestJson<PaperOrderResponse>(`${baseUrl}/auto/orders`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function cancelOrder(baseUrl: string, exchange: string, orderId: string) {
   return requestJson<OrderState>(
-    `${baseUrl}/api/v1/orders/${encodeURIComponent(orderId)}/cancel`,
-    { method: "POST" },
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}`,
+    { method: "DELETE" },
   );
 }
 
-export async function queryOrder(baseUrl: string, orderId: string) {
+export async function queryOrder(baseUrl: string, exchange: string, orderId: string) {
   return requestJson<OrderState>(
-    `${baseUrl}/api/v1/orders/${encodeURIComponent(orderId)}`,
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}`,
+  );
+}
+
+export async function fetchOrderFills(baseUrl: string, exchange: string, orderId: string) {
+  return requestJson<OrderFill[]>(
+    `${baseUrl}/orders/${encodeURIComponent(exchange)}/${encodeURIComponent(orderId)}/fills`,
+    {},
+    1,
   );
 }

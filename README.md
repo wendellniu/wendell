@@ -33,25 +33,47 @@ uv run uvicorn app.main:app --reload
 
 Open `http://127.0.0.1:8000/health` to verify the service, and `/docs` for the generated API schema.
 
-## Dashboard prototype
+## Dashboard（监控面板 / 交易终端）
 
-The lightweight frontend lives in `dashboard/`. Start the backend first, then run:
+前端位于 `dashboard/`，包含两个视图：
+
+- **监控面板**（默认）：账户权益与盈亏曲线、KPI 概览（余额/保证金/未实现盈亏/已实现盈亏/收益率/开放仓位）、实时持仓、订单记录、自动决策、风控告警、交易信号与操作日志。提供策略启停与风控紧急关闭入口，所有关键操作均需二次确认。
+- **交易终端**：专业 K 线、下单/撤单、Paper/实盘切换（实盘需显式开启）与策略状态展示。
+
+### 本地运行
 
 ```bash
 cd dashboard
-npm install
+npm ci
 npm run dev
 ```
 
-Open the printed Vite URL, enter the backend API Base URL (default: `http://127.0.0.1:8000`), and press **连接**. The value is persisted in `localStorage`.
+打开 Vite 输出的 URL。默认以**模拟数据**启动（`settings.mockMode = true`），无需任何后端即可查看完整监控面板；点击顶部「模拟数据 · 点击切真实」可切换到真实 API。API Base URL、交易对、刷新间隔等可在「设置」中修改并持久化到 `localStorage`。
 
-> CORS: when calling the dashboard from another origin, configure FastAPI CORS middleware before production integration.
-
-Run the production build check:
+生产构建检查：
 
 ```bash
 npm run build
 ```
+
+### 数据源与接口
+
+Vite 开发代理在 `vite.config.ts` 中配置（`VITE_BACKEND_ORIGIN` / `VITE_PAPER_BACKEND_ORIGIN` 可覆盖）：
+
+- 主后端 `/api/v1`：健康检查、K 线、策略、信号、风控事件、订单。
+- Paper 后端 `/paper/api/v1`：账户汇总、持仓、自动决策与风控事件。
+- 监控扩展接口：
+  - `GET /account/equity-history` → `EquityPoint[]`（账户权益/盈亏曲线）
+  - `POST /strategies/{id}/start`、`POST /strategies/{id}/stop` → `{ id, status }`
+  - `POST /auto/emergency-close` → `{ closed, message }`
+
+后端未实现某接口时（404）前端展示空状态而非报错；其他失败展示错误原因并写入操作日志。所有列表都实现了加载/空/错误状态。
+
+### 安全说明
+
+界面只展示余额、盈亏、仓位与风控等聚合信息，不展示私钥、API secret 或完整账户凭证。策略启停与风控紧急关闭均为高风险操作，必须在二次确认弹窗中明确点击后才会执行。
+
+> CORS：若前端与后端不同源，生产环境需配置 FastAPI CORS 中间件；本地开发使用 Vite 代理可规避。
 
 ## Market data
 
