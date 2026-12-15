@@ -13,6 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Side = Literal["buy", "sell"]
+SignalDirection = Literal["long", "short", "hold"]
 MarketEventType = Literal["candle", "trade", "orderbook", "ticker"]
 
 

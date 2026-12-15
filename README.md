@@ -61,7 +61,6 @@ npm run build
 
 ## Market data
 
-<<<<<<< HEAD
 - `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches Binance spot candles through the adapter.
 - `GET /api/v1/orders/binance` returns the current Binance order list consumed by the terminal.
 - The terminal uses `limit=180`, renders candlesticks and volume with `lightweight-charts`, and supports period switching, crosshair, zoom, and fit-to-content.
@@ -69,13 +68,6 @@ npm run build
 - `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles (shared by strategy and backtest).
 - `GET /api/v1/market/ticker`, `/orderbook`, `/trades` refresh and cache real-time snapshots; `GET /api/v1/market/snapshot?kind=ticker` reads the latest snapshot.
 - `GET /api/v1/market/adapters` lists available adapters.
-=======
-- `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches candles through the configured adapter.
-- Add `persist=true` to upsert the returned candles into the candle store.
-- `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles (shared by strategy and backtest).
-- `GET /api/v1/market/ticker`, `/orderbook`, `/trades` refresh and cache real-time snapshots; `GET /api/v1/market/snapshot?kind=ticker` reads the latest snapshot.
-- `GET /api/v1/market/adapters` lists available adapters.
->>>>>>> agent/workbuddy/110ddd9901fd
 - Interval values follow Binance formats such as `1m`, `1h`, and `1d`.
 
 By default `MARKET_ADAPTER=mock` produces deterministic synthetic data and both stores are in-memory, so the full pull → write → query flow runs with **no exchange credentials, PostgreSQL or Redis**. Set `MARKET_ADAPTER=binance` / `okx` and `DATABASE_URL` / `REDIS_URL` to use live exchange adapters and persistent storage. All exchange interaction is confined to `app/market/adapter.py`; rate limiting, retries, WS reconnection and error translation are built in. Run the test suite with `uv run pytest`.
@@ -86,3 +78,138 @@ By default `MARKET_ADAPTER=mock` produces deterministic synthetic data and both 
 - Exchange adapters stay in adapter modules; domain code consumes only normalized models and interfaces.
 - Services share PostgreSQL sessions through `DatabaseSessionManager` and Redis clients through `RedisManager`.
 - New configuration values are added to `Settings` so they remain typed and documented through `.env.example`.
+
+## Strategy engine
+
+A framework-agnostic, reusable engine lives in `app/strategy/`. Strategies emit one
+standardized `Signal` (direction / strength / `PositionSuggestion` / reason) that is
+shared by live trading and backtesting, so strategy code is never forked.
+
+```text
+app/strategy/
+  types.py        # StrategyInput, Signal, PositionSuggestion, config, run events
+  indicators.py   # pure SMA / EMA / rolling mean / std / z-score
+  base.py         # Strategy ABC + @register_strategy catalogue
+  strategies.py   # built-ins: trend_following, mean_reversion
+  engine.py       # registry, lifecycle, params/enable management, audit events
+  adapters.py     # BacktestStrategyAdapter (same run path as live)
+  api.py          # optional FastAPI management router
+```
+
+Quick start (no infrastructure required):
+
+```bash
+python3 -m unittest discover -s tests -v          # or: uv run pytest
+python3 -c "from app.strategy.engine import StrategyEngine; e = StrategyEngine(); print(e.health())"
+```
+
+Mount the HTTP management interface in FastAPI:
+
+```python
+from app.strategy.api import create_router, default_engine
+app.include_router(create_router(default_engine), prefix="/api/v1")
+```
+
+Endpoints: `GET /strategies`, `POST /strategies`, `GET/PUT /strategies/{name}/config`,
+`POST /strategies/{name}/start|stop|run`, `GET /strategies/events`, `GET /strategies/health`.
+
+### Adding a strategy
+
+Subclass `Strategy`, decorate with `@register_strategy`, implement `compute_signal`.
+No engine code changes are required:
+
+```python
+from app.strategy.base import Strategy, register_strategy
+from app.strategy.types import Signal, PositionSuggestion, StrategyInput
+
+@register_strategy
+class MyStrategy(Strategy):
+    name = "my_strategy"
+
+    def compute_signal(self, inp: StrategyInput) -> Signal:
+        return Signal(
+            symbol=inp.symbol, direction="hold", strength=0.0, reason="demo",
+            suggestion=PositionSuggestion(side="flat", target_weight=0.0),
+            strategy_name=self.name, strategy_version=self.version,
+        )
+```
+
+Then `engine.create("my_strategy")`, `engine.start("my_strategy")`, and
+`engine.run("my_strategy", StrategyInput(...))`.
+
+## Backtest system
+
+The backtester lives in `app/backtest/` and drives strategies through the same
+`StrategyEngine.run` call live trading uses, so a strategy is never written in
+two variants. Signals from a completed bar are filled at the **next bar's open**,
+so results contain no look-ahead bias.
+
+```text
+app/backtest/
+  models.py     # BacktestConfig / BacktestResult / metrics / trade records
+  fees.py       # deterministic flat-bps fee and fixed-bps slippage models
+  matching.py   # market + limit fill simulation, simulated position/ledger
+  metrics.py    # return, max drawdown, Sharpe/Sortino, win rate, profit factor
+  engine.py     # the backtest driver (strategy -> fills -> equity curve)
+  store.py      # result persistence + side-by-side comparison
+  sweep.py      # parameter grid search and ranking
+  api.py        # FastAPI router for running/querying backtests
+```
+
+### Python usage
+
+```python
+from app.backtest import BacktestEngine, BacktestConfig
+from app.domain.models import Candle  # your historical OHLCV series
+
+engine = BacktestEngine()
+result = engine.run(
+    BacktestConfig(strategy_name="trend_following", symbol="BTCUSDT",
+                   initial_capital=10_000, fee_bps=10, slippage_bps=5),
+    candles,
+)
+print(result.metrics.total_return, result.metrics.max_drawdown, result.metrics.sharpe_ratio)
+```
+
+A run is fully reproducible: the `run_id` is a hash of the config and candles,
+and the same inputs always produce byte-identical metrics, trades and equity
+curve (wall-clock time is never part of the result). Results are saved through
+the store; the default `JsonFileBacktestStore` appends to the path named by
+`BACKTEST_RESULTS_PATH` (default `.data/backtest_results.jsonl`), so they
+survive a restart. Use `InMemoryBacktestStore()` when a process-local store is
+preferable.
+
+### Parameter sweep and comparison
+
+```python
+from app.backtest.sweep import run_sweep, compare
+results = run_sweep(
+    engine, BacktestConfig("trend_following", "BTCUSDT"), candles,
+    param_grid={"fast_period": [5, 9], "slow_period": [20, 21]},
+    rank_by="sharpe_ratio",   # max_drawdown ranks lowest-is-best
+)
+print(compare(results)["best_by_metric"])
+```
+
+### HTTP API
+
+Mounted at `/api/v1` by `app/main.py` (POST bodies carry the candle series):
+
+- `POST /backtests/run` — run one backtest, return metrics, trades and equity curve.
+- `POST /backtests/sweep` — run a parameter grid and return ranked results + comparison.
+- `POST /backtests/compare` — compare stored runs by `run_ids`.
+- `GET /backtests` — list stored runs.
+- `GET /backtests/{run_id}` — fetch one stored result.
+- `GET /backtests/health` — module health check.
+
+`GET /health` reports overall service status. Results include a numeric equity
+curve and metrics that the dashboard can render directly.
+
+```bash
+uv run pytest            # 46 tests: strategy engine + backtest module
+uv run uvicorn app.main:app --reload
+```
+
+> Note: strategy output is a *suggestion*. Any live order path must still pass
+> the risk module (EURO-8) before execution; the backtester never touches live
+> orders.

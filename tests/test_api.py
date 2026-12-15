@@ -15,7 +15,9 @@ def client() -> TestClient:
 
 
 def test_health(client: TestClient) -> None:
-    assert client.get("/health").json() == {"status": "ok", "module": "market"}
+    health = client.get("/health").json()
+    assert health["status"] == "ok"
+    assert set(health["modules"]) == {"market", "strategy", "backtest"}
 
 
 def test_candle_endpoints(client: TestClient) -> None:
