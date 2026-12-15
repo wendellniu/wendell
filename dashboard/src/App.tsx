@@ -10,6 +10,9 @@ import {
   fetchCandles,
   fetchHealth,
   fetchOrders,
+  fetchPaperAccountSummary,
+  fetchPaperPositions,
+  fetchPaperRiskEvents,
   fetchRiskEvents,
   fetchSignals,
   fetchStrategies,
@@ -19,6 +22,9 @@ import {
   type Health,
   type OrderAction,
   type OrderState,
+  type PaperAccountSummary,
+  type PaperPosition,
+  type PaperRiskEvent,
   type RiskEvent,
   type Signal,
   type StrategyState,
@@ -32,7 +38,7 @@ type LoadState<T> =
 
 type Side = "buy" | "sell";
 type OrderType = "limit" | "market";
-type BottomTab = "orders" | "fills" | "signals" | "risks" | "logs";
+type BottomTab = "orders" | "fills" | "signals" | "risks" | "paper_positions" | "paper_risks" | "logs";
 type LogEntry = { time: string; level: "info" | "error"; message: string };
 type PendingOrder = { side: Side; type: OrderType; quantity: string; price: string };
 
@@ -41,6 +47,7 @@ const DEFAULT_API_BASE_URL = "/api/v1";
 const SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
 const INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"];
 const PAPER_BALANCE = 10000;
+const PAPER_API_BASE_URL = "/paper/api/v1";
 
 function resolveInitialBaseUrl() {
   const saved = localStorage.getItem(API_BASE_URL_KEY);
@@ -102,6 +109,9 @@ export default function App() {
   const [signals, setSignals] = useState<LoadState<Signal[]>>({ state: "empty" });
   const [risks, setRisks] = useState<LoadState<RiskEvent[]>>({ state: "empty" });
   const [orders, setOrders] = useState<LoadState<OrderState[]>>({ state: "empty" });
+  const [paperAccount, setPaperAccount] = useState<LoadState<PaperAccountSummary>>({ state: "loading" });
+  const [paperPositions, setPaperPositions] = useState<LoadState<PaperPosition[]>>({ state: "empty" });
+  const [paperRisks, setPaperRisks] = useState<LoadState<PaperRiskEvent[]>>({ state: "empty" });
   const [symbol, setSymbol] = useState("BTCUSDT");
   const [interval, setInterval] = useState("1m");
   const [favorites, setFavorites] = useState<string[]>(["BTCUSDT", "ETHUSDT"]);
@@ -196,6 +206,9 @@ export default function App() {
     setSignals({ state: "empty" });
     setRisks({ state: "empty" });
     setOrders({ state: "empty" });
+    setPaperAccount({ state: "loading" });
+    setPaperPositions({ state: "empty" });
+    setPaperRisks({ state: "empty" });
     try {
       setHealth({ state: "ready", data: await fetchHealth(baseUrl) });
     } catch (error) {
@@ -228,7 +241,15 @@ export default function App() {
       loadList(setSignals, () => fetchSignals(baseUrl), "信号"),
       loadList(setRisks, () => fetchRiskEvents(baseUrl), "风控"),
       loadList(setOrders, () => fetchOrders(baseUrl), "订单"),
+      loadList(setPaperPositions, () => fetchPaperPositions(PAPER_API_BASE_URL), "Paper 持仓"),
+      loadList(setPaperRisks, () => fetchPaperRiskEvents(PAPER_API_BASE_URL), "Paper 风控"),
     ]);
+    try {
+      setPaperAccount({ state: "ready", data: await fetchPaperAccountSummary(PAPER_API_BASE_URL) });
+    } catch (error) {
+      setPaperAccount({ state: "error", message: errorMessage(error) });
+      appendLog("error", `Paper 账户加载失败：${errorMessage(error)}`);
+    }
   }, [appendLog]);
 
   useEffect(() => {
@@ -246,7 +267,7 @@ export default function App() {
   const estimate = unitPrice * Number(quantity || 0);
   const healthText = health.state === "ready" ? `${health.data.status} · ${health.data.environment}` : health.state === "error" ? "离线" : "检测中";
   const connected = health.state === "ready";
-  const alertCount = [health, candles, strategies, signals, risks, orders, order].filter((item) => item.state === "error").length;
+  const alertCount = [health, candles, strategies, signals, risks, orders, order, paperAccount, paperPositions, paperRisks].filter((item) => item.state === "error").length;
 
   const executeOrder = useCallback(async (request: PendingOrder) => {
     setOrder({ state: "loading" });
@@ -296,7 +317,14 @@ export default function App() {
             <span className={`h-2 w-2 rounded-full ${connected ? "bg-emerald-400" : "bg-rose-400"}`} />
             {healthText}
           </span>
-          <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Paper · 10,000.00 USDT</span>
+          {paperAccount.state === "ready" ? (
+            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">
+              Paper · {Number(paperAccount.data.balance).toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT ·
+              收益 {Number(paperAccount.data.total_return_rate).toLocaleString("zh-CN", { style: "percent", maximumFractionDigits: 2 })}
+            </span>
+          ) : (
+            <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Paper · {paperAccount.state === "error" ? "离线" : "加载中"}</span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <button type="button" onClick={() => setShowAlerts((current) => !current)} className={`rounded-md px-2 py-1 text-xs ${alertCount ? "bg-amber-500/15 text-amber-300" : "bg-zinc-800 text-zinc-300"}`}>
@@ -364,7 +392,7 @@ export default function App() {
 
           <section className="h-56 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/80">
             <div className="flex h-9 items-center gap-1 border-b border-zinc-800 px-2 text-xs">
-              {([["orders", "订单"], ["fills", "成交"], ["signals", "信号"], ["risks", "风险"], ["logs", "日志"]] as [BottomTab, string][]).map(([key, label]) => (
+              {([["orders", "订单"], ["fills", "成交"], ["signals", "信号"], ["risks", "风险"], ["paper_positions", "Paper 持仓"], ["paper_risks", "Paper 风控"], ["logs", "日志"]] as [BottomTab, string][]).map(([key, label]) => (
                 <button key={key} type="button" onClick={() => setBottomTab(key)} className={`rounded px-2 py-1 ${bottomTab === key ? "bg-zinc-800 text-white" : "text-zinc-400"}`}>{label}</button>
               ))}
             </div>
@@ -393,6 +421,39 @@ export default function App() {
                   ))}
                 </DataTable>
               ) : risks.state === "error" ? <p className="p-3 text-xs text-rose-300">{risks.message}</p> : <LoadBlock state={risks.state} empty={risks.state === "empty" ? risks.message : undefined} />)}
+              {bottomTab === "paper_positions" && (paperPositions.state === "ready" ? paperPositions.data.filter((item) => item.status === "open").length > 0 ? (
+                <DataTable headings={["交易对", "方向", "数量", "名义", "杠杆", "保证金", "开仓价", "现价", "已实现盈亏"]}>
+                  {paperPositions.data.filter((item) => item.status === "open").map((item) => (
+                    <tr key={item.position_id}>
+                      <td className="px-3 py-2">{item.symbol}</td>
+                      <td className="px-3 py-2">{item.side}</td>
+                      <td className="px-3 py-2">{number(item.quantity)}</td>
+                      <td className="px-3 py-2">{number(item.notional)}</td>
+                      <td className="px-3 py-2">{number(item.leverage)}x</td>
+                      <td className="px-3 py-2">{number(item.margin_used)}</td>
+                      <td className="px-3 py-2">{number(item.entry_price)}</td>
+                      <td className="px-3 py-2">{number(item.last_price)}</td>
+                      <td className="px-3 py-2">{number(item.realized_pnl)}</td>
+                    </tr>
+                  ))}
+                </DataTable>
+              ) : (
+                <LoadBlock state="empty" empty="当前没有开放仓位" />
+              ) : paperPositions.state === "error" ? <p className="p-3 text-xs text-rose-300">{paperPositions.message}</p> : <LoadBlock state={paperPositions.state} empty={paperPositions.state === "empty" ? paperPositions.message : undefined} />)}
+              {bottomTab === "paper_risks" && (paperRisks.state === "ready" ? (
+                <DataTable headings={["时间", "动作", "交易对", "结果", "原因", "延迟"]}>
+                  {paperRisks.data.map((item) => (
+                    <tr key={item.request_id}>
+                      <td className="px-3 py-2">{formatDate(item.created_at)}</td>
+                      <td className="px-3 py-2">{item.action}</td>
+                      <td className="px-3 py-2">{item.symbol}</td>
+                      <td className="px-3 py-2">{item.accepted ? "通过" : "拒绝"}</td>
+                      <td className="px-3 py-2">{item.reason ?? "—"}</td>
+                      <td className="px-3 py-2">{item.latency_ms.toFixed(3)}ms</td>
+                    </tr>
+                  ))}
+                </DataTable>
+              ) : paperRisks.state === "error" ? <p className="p-3 text-xs text-rose-300">{paperRisks.message}</p> : <LoadBlock state={paperRisks.state} empty={paperRisks.state === "empty" ? paperRisks.message : undefined} />)}
               {bottomTab === "logs" && (
                 <div className="p-2 font-mono text-xs">
                   {logs.length === 0 ? <p className="py-6 text-center text-zinc-500">暂无日志</p> : logs.map((entry, index) => (
@@ -404,7 +465,7 @@ export default function App() {
           </section>
         </div>
 
-        <div className="grid min-h-0 grid-rows-[auto_auto_minmax(0,1fr)] gap-2">
+        <div className="grid min-h-0 grid-rows-[auto_auto_auto_minmax(0,1fr)] gap-2">
           <Card title="下单">
             <div className="grid grid-cols-2 gap-2 p-3">
               {(["buy", "sell"] as Side[]).map((item) => (
@@ -450,6 +511,13 @@ export default function App() {
                   <p className="text-zinc-500">{Object.entries(item.parameters ?? {}).map(([key, value]) => `${key}=${value}`).join(" · ")}</p>
                 </div>
               )) : strategies.state === "error" ? <p className="p-3 text-xs text-rose-300">{strategies.message}</p> : <LoadBlock state={strategies.state} empty={strategies.state === "empty" ? strategies.message : undefined} />}
+            </div>
+          </Card>
+
+          <Card title="执行风控">
+            <div className="space-y-1 p-3 text-xs text-zinc-400">
+              <p>硬性止损 · 分批止盈 · 部分或全部平仓。</p>
+              <p>限频执行 · 专用 API Key · 降低封号 / 封 IP 风险。</p>
             </div>
           </Card>
         </div>

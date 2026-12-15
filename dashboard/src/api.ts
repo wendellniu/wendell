@@ -48,6 +48,43 @@ export type RiskEvent = {
   created_at: string;
 };
 
+export type PaperAccountSummary = {
+  balance: string;
+  used_margin: string;
+  unrealized_pnl: string;
+  realized_pnl: string;
+  total_return_rate: string;
+  open_positions: number;
+  initial_balance: string;
+};
+
+export type PaperPosition = {
+  position_id: string;
+  symbol: string;
+  side: string;
+  entry_price: string;
+  quantity: string;
+  notional: string;
+  leverage: string;
+  margin_used: string;
+  opened_at: string;
+  status: string;
+  realized_pnl: string;
+  fees_paid: string;
+  slippage_cost: string;
+  last_price: string;
+};
+
+export type PaperRiskEvent = {
+  request_id: string;
+  action: string;
+  symbol: string;
+  accepted: boolean;
+  reason: string | null;
+  latency_ms: number;
+  created_at: string;
+};
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -118,6 +155,18 @@ export async function fetchSignals(baseUrl: string) {
 
 export async function fetchRiskEvents(baseUrl: string) {
   return requestJson<RiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+}
+
+export async function fetchPaperAccountSummary(baseUrl: string) {
+  return requestJson<PaperAccountSummary>(`${baseUrl}/account/summary`, {}, 1);
+}
+
+export async function fetchPaperPositions(baseUrl: string) {
+  return requestJson<PaperPosition[]>(`${baseUrl}/auto/positions`, {}, 1);
+}
+
+export async function fetchPaperRiskEvents(baseUrl: string) {
+  return requestJson<PaperRiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
 }
 
 export async function fetchOrders(baseUrl: string) {
