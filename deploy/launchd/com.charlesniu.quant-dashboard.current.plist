@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>com.charlesniu.quant-dashboard.current</string>
+    <key>WorkingDirectory</key>
+    <string>/Users/charlesniu/multica_workspaces_desktop-api.multica.ai/europa-qap1-32cd8baa1297/euro-26-b4fdd6ad927d/workdir/wendell/dashboard</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>/bin/bash</string>
+      <string>-lc</string>
+      <string>exec npm run preview -- --host 0.0.0.0 --port 5173 --strictPort</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/charlesniu/multica_workspaces_desktop-api.multica.ai/europa-qap1-32cd8baa1297/euro-26-b4fdd6ad927d/workdir/wendell/logs/frontend-5173.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/charlesniu/multica_workspaces_desktop-api.multica.ai/europa-qap1-32cd8baa1297/euro-26-b4fdd6ad927d/workdir/wendell/logs/frontend-5173.err.log</string>
+  </dict>
+</plist>
