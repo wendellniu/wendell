@@ -60,6 +60,18 @@ npm run build
 - `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles.
 - Interval values follow Binance formats such as `1m`, `1h`, and `1d`.
 
+## Order execution
+
+The execution module in `app/trading/` keeps business code isolated from exchange SDKs:
+
+- `OrderRequest`, `Order`, `Fill`, and `OrderEvent` define the normalized order lifecycle.
+- `BinanceOrderAdapter` and `OkxOrderAdapter` use an injected signed HTTP client; credentials are supplied only by the caller or environment/secrets.
+- `MockOrderAdapter` provides deterministic paper/test paths without network access.
+- `OrderExecutionService` validates requests, derives deterministic client order IDs, suppresses duplicate idempotency keys, retries transient submissions, records fills and cancellations, reconciles active orders, and appends an ordered audit log.
+- Add an async listener with `service.subscribe(async_listener)` to feed strategy engines or dashboard event consumers.
+
+Run execution tests with `uv run pytest tests/test_order_execution.py`.
+
 ## Extension conventions
 
 - Market data, strategy, execution, and risk integrations implement the abstract classes in `app/domain/interfaces.py`.
