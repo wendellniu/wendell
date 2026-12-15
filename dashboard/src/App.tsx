@@ -168,7 +168,9 @@ function AccountBar({
   const paperReturn = paper.state === "ready" ? Number(paper.data.total_return_rate) : 0;
   const liveReturn = live.state === "ready" ? Number(live.data.unrealized_return_rate) : 0;
   const livePnl = live.state === "ready" ? Number(live.data.unrealized_pnl) : 0;
-  const liveReturnTone = live.state === "ready" && liveReturn > 0 ? "positive" : live.state === "ready" && liveReturn < 0 ? "negative" : "default";
+  const liveDisabled = live.state === "ready" && !live.data.configured;
+  const liveAmount = live.state === "ready" && live.data.configured ? formatAmount : () => "—";
+  const liveReturnTone = !liveDisabled && live.state === "ready" && liveReturn > 0 ? "positive" : !liveDisabled && live.state === "ready" && liveReturn < 0 ? "negative" : "default";
   const paperReturnTone = paper.state === "ready" && paperReturn > 0 ? "positive" : paper.state === "ready" && paperReturn < 0 ? "negative" : "default";
   const liveHint = live.state === "ready" && !live.data.configured
     ? live.data.reason ?? "Live 已禁用"
@@ -188,17 +190,17 @@ function AccountBar({
         <section className="rounded-xl border border-zinc-800 bg-zinc-900/80 p-3">
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-amber-400" />
+              <span className={`h-2 w-2 rounded-full ${liveDisabled ? "bg-zinc-600" : "bg-amber-400"}`} />
               <span className="text-sm font-semibold text-zinc-100">实盘账户</span>
             </div>
             <span className="text-[11px] text-zinc-500">{liveHint}</span>
           </div>
-          <div className="grid grid-cols-5 gap-2">
-            <AccountMetric label="余额" value={live.state === "ready" ? formatAmount(live.data.wallet_balance) : "—"} hint="Wallet Balance" />
-            <AccountMetric label="未实现收益率" value={live.state === "ready" ? formatSignedPercent(liveReturn) : "—"} tone={liveReturnTone} hint="Unrealized ROI" />
-            <AccountMetric label="未实现盈亏" value={live.state === "ready" ? formatAmount(livePnl) : "—"} hint="USDT" />
-            <AccountMetric label="可用余额" value={live.state === "ready" ? formatAmount(live.data.available_balance) : "—"} hint="Available" />
-            <AccountMetric label="占用保证金" value={live.state === "ready" ? formatAmount(live.data.initial_margin) : "—"} hint="Initial Margin" />
+          <div className={`grid grid-cols-5 gap-2 ${liveDisabled ? "opacity-55" : ""}`}>
+            <AccountMetric label="余额" value={liveDisabled ? "—" : liveAmount(live.state === "ready" ? live.data.wallet_balance : 0)} hint={liveDisabled ? "Live 未启用" : "Wallet Balance"} />
+            <AccountMetric label="未实现收益率" value={liveDisabled ? "—" : formatSignedPercent(liveReturn)} tone={liveReturnTone} hint={liveDisabled ? "Live 未启用" : "Unrealized ROI"} />
+            <AccountMetric label="未实现盈亏" value={liveDisabled ? "—" : liveAmount(livePnl)} hint={liveDisabled ? "Live 未启用" : "USDT"} />
+            <AccountMetric label="可用余额" value={liveDisabled ? "—" : liveAmount(live.state === "ready" ? live.data.available_balance : 0)} hint={liveDisabled ? "Live 未启用" : "Available"} />
+            <AccountMetric label="占用保证金" value={liveDisabled ? "—" : liveAmount(live.state === "ready" ? live.data.initial_margin : 0)} hint={liveDisabled ? "Live 未启用" : "Initial Margin"} />
           </div>
         </section>
 
