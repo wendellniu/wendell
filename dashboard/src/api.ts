@@ -23,6 +23,31 @@ export type OrderState = {
 
 export type OrderAction = "submit" | "cancel" | "query";
 
+export type StrategyState = {
+  id: string;
+  name: string;
+  status: string;
+  symbol: string;
+  parameters: Record<string, string | number | boolean>;
+};
+
+export type Signal = {
+  strategy_id: string;
+  symbol: string;
+  side: string;
+  action: string;
+  created_at: string;
+  reason: string;
+};
+
+export type RiskEvent = {
+  id: string;
+  level: string;
+  rule: string;
+  message: string;
+  created_at: string;
+};
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -32,19 +57,43 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
+function healthPath(baseUrl: string) {
+  return baseUrl.replace(/\/api\/v1\/?$/, "") || "";
+}
+
+async function requestJson<T>(
+  url: string,
+  init: RequestInit = {},
+  retries = 0,
+): Promise<T> {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(8000),
+      });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     const message =
-      typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`;
+          typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`;
     throw new ApiError(message, response.status);
   }
-  return (await response.json()) as T;
+      return (await response.json()) as T;
+    } catch (error) {
+      const retriable = retries > attempt && !(error instanceof ApiError);
+      if (!retriable) {
+        throw error instanceof ApiError
+          ? error
+          : new ApiError("后端连接失败，请确认服务已启动", 0);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+  }
+  throw new ApiError("后端连接失败，请确认服务已启动", 0);
 }
 
 export async function fetchHealth(baseUrl: string) {
-  return requestJson<Health>(`${baseUrl}/health`);
+  return requestJson<Health>(`${healthPath(baseUrl)}/health`, {}, 1);
 }
 
 export async function fetchCandles(
@@ -53,12 +102,30 @@ export async function fetchCandles(
   interval: string,
 ) {
   return requestJson<Candle[]>(
-    `${baseUrl}/api/v1/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=50`,
+    `${baseUrl}/market/candles?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=180`,
+    {},
+    1,
   );
 }
 
+export async function fetchStrategies(baseUrl: string) {
+  return requestJson<StrategyState[]>(`${baseUrl}/strategies`, {}, 1);
+}
+
+export async function fetchSignals(baseUrl: string) {
+  return requestJson<Signal[]>(`${baseUrl}/strategies/signals`, {}, 1);
+}
+
+export async function fetchRiskEvents(baseUrl: string) {
+  return requestJson<RiskEvent[]>(`${baseUrl}/risk/events`, {}, 1);
+}
+
+export async function fetchOrders(baseUrl: string, symbol: string) {
+  return requestJson<OrderState[]>(`${baseUrl}/orders?symbol=${encodeURIComponent(symbol)}&limit=50`, {}, 1);
+}
+
 export async function submitOrder(baseUrl: string, body: Record<string, unknown>) {
-  return requestJson<OrderState>(`${baseUrl}/api/v1/orders`, {
+  return requestJson<OrderState>(`${baseUrl}/orders`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -67,13 +134,13 @@ export async function submitOrder(baseUrl: string, body: Record<string, unknown>
 
 export async function cancelOrder(baseUrl: string, orderId: string) {
   return requestJson<OrderState>(
-    `${baseUrl}/api/v1/orders/${encodeURIComponent(orderId)}/cancel`,
+    `${baseUrl}/orders/${encodeURIComponent(orderId)}/cancel`,
     { method: "POST" },
   );
 }
 
 export async function queryOrder(baseUrl: string, orderId: string) {
   return requestJson<OrderState>(
-    `${baseUrl}/api/v1/orders/${encodeURIComponent(orderId)}`,
+    `${baseUrl}/orders/${encodeURIComponent(orderId)}`,
   );
 }

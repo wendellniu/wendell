@@ -1,266 +1,478 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createChart,
+  type IChartApi,
+  type ISeriesApi,
+  type UTCTimestamp,
+} from "lightweight-charts";
 import {
   cancelOrder,
   fetchCandles,
   fetchHealth,
+  fetchOrders,
+  fetchRiskEvents,
+  fetchSignals,
+  fetchStrategies,
   queryOrder,
   submitOrder,
   type Candle,
   type Health,
   type OrderAction,
   type OrderState,
+  type RiskEvent,
+  type Signal,
+  type StrategyState,
 } from "./api";
 
 type LoadState<T> =
   | { state: "loading" }
-  | { state: "empty" }
+  | { state: "empty"; message?: string }
   | { state: "error"; message: string }
   | { state: "ready"; data: T };
 
-const API_BASE_URL_KEY = "quant-dashboard-api-base-url";
-const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
+type Side = "buy" | "sell";
+type OrderType = "limit" | "market";
+type BottomTab = "orders" | "fills" | "signals" | "risks" | "logs";
+type LogEntry = { time: string; level: "info" | "error"; message: string };
+type PendingOrder = { side: Side; type: OrderType; quantity: string; price: string };
 
-function format(value: string | null) {
-  return value ?? "—";
+const API_BASE_URL_KEY = "quant-dashboard-api-base-url";
+const DEFAULT_API_BASE_URL = "/api/v1";
+const SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"];
+const INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"];
+const PAPER_BALANCE = 10000;
+
+function resolveInitialBaseUrl() {
+  const saved = localStorage.getItem(API_BASE_URL_KEY);
+  return !saved || saved === "http://127.0.0.1:8000" ? DEFAULT_API_BASE_URL : saved;
 }
 
-function StateMessage({
-  state,
-  empty,
-}: {
-  state: "loading" | "empty";
-  empty?: string;
-}) {
+function formatDate(value: string) {
+  return new Date(value).toLocaleString("zh-CN", { hour12: false });
+}
+
+function number(value: string | null | undefined) {
+  if (!value) return "—";
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed.toLocaleString("zh-CN", { maximumFractionDigits: 8 }) : value;
+}
+
+function errorMessage(error: unknown, fallback = "请求失败") {
+  return error instanceof Error ? error.message : fallback;
+}
+
+function LoadBlock({ state, empty = "暂无数据" }: { state: "loading" | "empty"; empty?: string }) {
   return (
-    <p className="text-sm text-slate-500">
-      {state === "loading" ? "加载中..." : empty ?? "暂无数据"}
-    </p>
+    <div className="flex h-full min-h-24 items-center justify-center text-sm text-zinc-500">
+      {state === "loading" ? "加载中..." : empty}
+    </div>
   );
 }
 
-function Panel({ title, children }: { title: string; children: ReactNode }) {
+function Card({ title, children, className = "" }: { title: string; children: ReactNode; className?: string }) {
   return (
-    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-      <h2 className="mb-4 text-lg font-semibold">{title}</h2>
-      {children}
+    <section className={`flex min-h-0 flex-col rounded-lg border border-zinc-800 bg-zinc-900/80 ${className}`}>
+      <header className="flex h-10 shrink-0 items-center border-b border-zinc-800 px-3 text-sm font-medium text-zinc-300">
+        <span>{title}</span>
+      </header>
+      <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
     </section>
   );
 }
 
-export default function App() {
-  const [apiBaseUrl, setApiBaseUrl] = useState(
-    () => localStorage.getItem(API_BASE_URL_KEY) ?? DEFAULT_API_BASE_URL,
+function DataTable({ headings, children }: { headings: string[]; children: ReactNode }) {
+  return (
+    <table className="w-full text-left text-xs">
+      <thead className="sticky top-0 bg-zinc-900 text-zinc-500">
+        <tr className="h-8">
+          {headings.map((heading) => <th key={heading} className="px-3 font-medium">{heading}</th>)}
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-zinc-800/70 text-zinc-200">{children}</tbody>
+    </table>
   );
-  const [savedBaseUrl, setSavedBaseUrl] = useState(apiBaseUrl);
+}
+
+export default function App() {
+  const [apiBaseUrl, setApiBaseUrl] = useState(resolveInitialBaseUrl);
+  const [savedBaseUrl, setSavedBaseUrl] = useState(apiBaseUrl.trim().replace(/\/$/, ""));
   const [health, setHealth] = useState<LoadState<Health>>({ state: "loading" });
+  const [candles, setCandles] = useState<LoadState<Candle[]>>({ state: "loading" });
+  const [strategies, setStrategies] = useState<LoadState<StrategyState[]>>({ state: "empty" });
+  const [signals, setSignals] = useState<LoadState<Signal[]>>({ state: "empty" });
+  const [risks, setRisks] = useState<LoadState<RiskEvent[]>>({ state: "empty" });
+  const [orders, setOrders] = useState<LoadState<OrderState[]>>({ state: "empty" });
   const [symbol, setSymbol] = useState("BTCUSDT");
   const [interval, setInterval] = useState("1m");
-  const [candles, setCandles] = useState<LoadState<Candle[]>>({ state: "loading" });
-  const [orderAction, setOrderAction] = useState<OrderAction>("submit");
-  const [orderId, setOrderId] = useState("");
-  const [orderQuantity, setOrderQuantity] = useState("0.001");
-  const [orderPrice, setOrderPrice] = useState("");
+  const [favorites, setFavorites] = useState<string[]>(["BTCUSDT", "ETHUSDT"]);
+  const [side, setSide] = useState<Side>("buy");
+  const [orderType, setOrderType] = useState<OrderType>("limit");
+  const [quantity, setQuantity] = useState("0.001");
+  const [price, setPrice] = useState("");
+  const [pendingOrder, setPendingOrder] = useState<PendingOrder | null>(null);
   const [order, setOrder] = useState<LoadState<OrderState>>({ state: "empty" });
+  const [orderId, setOrderId] = useState("");
+  const [bottomTab, setBottomTab] = useState<BottomTab>("orders");
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [showAlerts, setShowAlerts] = useState(false);
+
+  const chartContainerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+
+  const appendLog = useCallback((level: LogEntry["level"], message: string) => {
+    setLogs((current) => [{ time: new Date().toISOString(), level, message }, ...current].slice(0, 100));
+  }, []);
 
   useEffect(() => {
-    localStorage.setItem(API_BASE_URL_KEY, apiBaseUrl);
-  }, [apiBaseUrl]);
+    localStorage.setItem(API_BASE_URL_KEY, savedBaseUrl);
+  }, [savedBaseUrl]);
 
-  const loadHealth = useCallback(async (baseUrl: string) => {
+  useEffect(() => {
+    if (!chartContainerRef.current || chartRef.current) return;
+    const chart = createChart(chartContainerRef.current, {
+      layout: { background: { color: "transparent" }, textColor: "#a1a1aa" },
+      grid: { vertLines: { color: "#27272a" }, horzLines: { color: "#27272a" } },
+      crosshair: { mode: 0 },
+      rightPriceScale: { borderColor: "#3f3f46" },
+      timeScale: { borderColor: "#3f3f46", timeVisible: true },
+    });
+    candleSeriesRef.current = chart.addCandlestickSeries({
+      upColor: "#10b981",
+      downColor: "#ef4444",
+      borderUpColor: "#10b981",
+      borderDownColor: "#ef4444",
+      wickUpColor: "#10b981",
+      wickDownColor: "#ef4444",
+    });
+    volumeSeriesRef.current = chart.addHistogramSeries({
+      priceFormat: { type: "volume" },
+      priceScaleId: "",
+    });
+    volumeSeriesRef.current.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
+    chartRef.current = chart;
+    const observer = new ResizeObserver(() => chart.applyOptions({
+      width: chartContainerRef.current?.clientWidth,
+      height: chartContainerRef.current?.clientHeight,
+    }));
+    observer.observe(chartContainerRef.current);
+    return () => {
+      observer.disconnect();
+      chart.remove();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+      volumeSeriesRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (candles.state !== "ready" || !candleSeriesRef.current || !volumeSeriesRef.current) return;
+    const sorted = [...candles.data].sort((a, b) => new Date(a.open_time).getTime() - new Date(b.open_time).getTime());
+    candleSeriesRef.current.setData(
+      sorted.map((item) => ({
+        time: (new Date(item.open_time).getTime() / 1000) as UTCTimestamp,
+        open: Number(item.open),
+        high: Number(item.high),
+        low: Number(item.low),
+        close: Number(item.close),
+      })),
+    );
+    volumeSeriesRef.current.setData(
+      sorted.map((item) => ({
+        time: (new Date(item.open_time).getTime() / 1000) as UTCTimestamp,
+        value: Number(item.volume),
+        color: Number(item.close) >= Number(item.open) ? "#10b98166" : "#ef444466",
+      })),
+    );
+    chartRef.current?.timeScale().fitContent();
+  }, [candles]);
+
+  const loadAll = useCallback(async (baseUrl: string, selectedSymbol: string, selectedInterval: string) => {
     setHealth({ state: "loading" });
+    setCandles({ state: "loading" });
+    setStrategies({ state: "empty" });
+    setSignals({ state: "empty" });
+    setRisks({ state: "empty" });
+    setOrders({ state: "empty" });
     try {
       setHealth({ state: "ready", data: await fetchHealth(baseUrl) });
     } catch (error) {
-      setHealth({
-        state: "error",
-        message: error instanceof Error ? error.message : "请求失败",
-      });
+      setHealth({ state: "error", message: errorMessage(error) });
+      appendLog("error", `健康检查失败：${errorMessage(error)}`);
     }
-  }, []);
-
-  const loadCandles = useCallback(
-    async (baseUrl: string, candleSymbol: string, candleInterval: string) => {
-      setCandles({ state: "loading" });
+    try {
+      const data = await fetchCandles(baseUrl, selectedSymbol, selectedInterval);
+      setCandles(data.length ? { state: "ready", data } : { state: "empty", message: "后端未返回 K 线数据" });
+    } catch (error) {
+      setCandles({ state: "error", message: errorMessage(error) });
+      appendLog("error", `行情请求失败：${errorMessage(error)}`);
+    }
+    const loadList = async <T,>(
+      set: (value: LoadState<T[]>) => void,
+      load: () => Promise<T[]>,
+      label: string,
+    ) => {
       try {
-        const data = await fetchCandles(baseUrl, candleSymbol, candleInterval);
-        setCandles(data.length ? { state: "ready", data } : { state: "empty" });
+        const data = await load();
+        set(data.length ? { state: "ready", data } : { state: "empty" });
       } catch (error) {
-        setCandles({
-          state: "error",
-          message: error instanceof Error ? error.message : "请求失败",
-        });
+        const status = (error as { status?: number }).status;
+        set(status === 404 ? { state: "empty", message: "当前后端未提供该接口" } : { state: "error", message: errorMessage(error) });
+        appendLog("error", `${label}加载失败：${errorMessage(error)}`);
       }
-    },
-    [],
-  );
-
-  const runOrder = useCallback(
-    async (action: OrderAction) => {
-      setOrder({ state: "loading" });
-      try {
-        const data =
-          action === "submit"
-            ? await submitOrder(savedBaseUrl, {
-                exchange: "binance",
-                symbol,
-                side: "buy",
-                order_type: orderPrice ? "limit" : "market",
-                quantity: orderQuantity,
-                price: orderPrice ? orderPrice : undefined,
-              })
-            : action === "cancel"
-              ? await cancelOrder(savedBaseUrl, orderId)
-              : await queryOrder(savedBaseUrl, orderId);
-        setOrder({ state: "ready", data });
-      } catch (error) {
-        setOrder({
-          state: "error",
-          message: error instanceof Error ? error.message : "请求失败",
-        });
-      }
-    },
-    [savedBaseUrl, symbol, orderQuantity, orderPrice, orderId],
-  );
+    };
+    await Promise.all([
+      loadList(setStrategies, () => fetchStrategies(baseUrl), "策略"),
+      loadList(setSignals, () => fetchSignals(baseUrl), "信号"),
+      loadList(setRisks, () => fetchRiskEvents(baseUrl), "风控"),
+      loadList(setOrders, () => fetchOrders(baseUrl, selectedSymbol), "订单"),
+    ]);
+  }, [appendLog]);
 
   useEffect(() => {
-    void loadHealth(savedBaseUrl);
-  }, [savedBaseUrl, loadHealth]);
+    void loadAll(savedBaseUrl, symbol, interval);
+  }, [loadAll, savedBaseUrl, symbol, interval]);
 
-  useEffect(() => {
-    void loadCandles(savedBaseUrl, symbol, interval);
-  }, [savedBaseUrl, symbol, interval, loadCandles]);
+  const latest = candles.state === "ready" ? candles.data.at(-1) : undefined;
+  const previous = candles.state === "ready" ? candles.data.at(-2) : undefined;
+  const changePercent = useMemo(() => {
+    if (!latest || !previous) return 0;
+    const open = Number(previous.close);
+    return open ? ((Number(latest.close) - open) / open) * 100 : 0;
+  }, [latest, previous]);
+  const unitPrice = orderType === "limit" ? Number(price || latest?.close || 0) : Number(latest?.close || 0);
+  const estimate = unitPrice * Number(quantity || 0);
+  const healthText = health.state === "ready" ? `${health.data.status} · ${health.data.environment}` : health.state === "error" ? "离线" : "检测中";
+  const connected = health.state === "ready";
+  const alertCount = [health, candles, strategies, signals, risks, orders, order].filter((item) => item.state === "error").length;
+
+  const executeOrder = useCallback(async (request: PendingOrder) => {
+    setOrder({ state: "loading" });
+    try {
+      const data = await submitOrder(savedBaseUrl, {
+        exchange: "binance",
+        symbol,
+        side: request.side,
+        order_type: request.type,
+        quantity: request.quantity,
+        price: request.type === "limit" ? request.price : undefined,
+      });
+      setOrder({ state: "ready", data });
+      appendLog("info", `下单成功：${request.side.toUpperCase()} ${symbol} ${request.quantity}`);
+    } catch (error) {
+      setOrder({ state: "error", message: errorMessage(error) });
+      appendLog("error", `下单失败：${errorMessage(error)}`);
+    } finally {
+      setPendingOrder(null);
+    }
+  }, [appendLog, savedBaseUrl, symbol]);
+
+  const runOrderControl = useCallback(async (action: OrderAction) => {
+    setOrder({ state: "loading" });
+    try {
+      const data = action === "cancel" ? await cancelOrder(savedBaseUrl, orderId) : await queryOrder(savedBaseUrl, orderId);
+      setOrder({ state: "ready", data });
+      appendLog("info", `订单${action === "cancel" ? "撤回" : "查询"}成功：${orderId}`);
+    } catch (error) {
+      setOrder({ state: "error", message: errorMessage(error) });
+      appendLog("error", `订单${action === "cancel" ? "撤回" : "查询"}失败：${errorMessage(error)}`);
+    }
+  }, [appendLog, orderId, savedBaseUrl]);
+
+  const marketRows = SYMBOLS.map((item) => {
+    const rows = item === symbol && candles.state === "ready" ? candles.data : [];
+    const row = rows.at(-1);
+    return { symbol: item, price: row ? Number(row.close) : null, favorite: favorites.includes(item) };
+  });
 
   return (
-    <main className="min-h-screen bg-slate-50 p-6">
-      <div className="mx-auto flex max-w-6xl flex-col gap-6">
-        <header className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-          <h1 className="text-2xl font-semibold">量化交易平台 Dashboard</h1>
-          <p className="mt-1 text-sm text-slate-500">健康检查 / K 线 / 订单操作</p>
-          <form
-            className="mt-4 flex flex-wrap items-end gap-3"
-            onSubmit={(event) => {
-              event.preventDefault();
-              setSavedBaseUrl(apiBaseUrl.trim().replace(/\/$/, ""));
-            }}
-          >
-            <label className="min-w-72 flex-1 text-sm">
-              <span className="mb-1 block">API Base URL</span>
-              <input
-                className="w-full rounded-md border border-slate-300 px-3 py-2"
-                value={apiBaseUrl}
-                onChange={(event) => setApiBaseUrl(event.target.value)}
-              />
-            </label>
-            <button type="submit" className="rounded-md bg-slate-900 px-4 py-2 text-sm text-white">
-              连接
-            </button>
+    <div className="flex h-screen min-w-[1180px] flex-col bg-zinc-950 text-zinc-100">
+      <header className="relative flex h-14 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-4">
+        <div className="flex items-center gap-4">
+          <span className="text-lg font-semibold tracking-wide">QUANT TERMINAL</span>
+          <span className={`flex items-center gap-2 rounded-md px-2 py-1 text-xs ${connected ? "bg-emerald-500/10 text-emerald-300" : "bg-rose-500/10 text-rose-300"}`}>
+            <span className={`h-2 w-2 rounded-full ${connected ? "bg-emerald-400" : "bg-rose-400"}`} />
+            {healthText}
+          </span>
+          <span className="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300">Paper · 10,000.00 USDT</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={() => setShowAlerts((current) => !current)} className={`rounded-md px-2 py-1 text-xs ${alertCount ? "bg-amber-500/15 text-amber-300" : "bg-zinc-800 text-zinc-300"}`}>
+            告警 {alertCount}
+          </button>
+          <form className="flex items-center gap-2" onSubmit={(event) => {
+            event.preventDefault();
+            const next = apiBaseUrl.trim().replace(/\/$/, "");
+            setApiBaseUrl(next);
+            setSavedBaseUrl(next);
+            appendLog("info", `切换后端：${next}`);
+          }}>
+            <input aria-label="API Base URL" className="h-8 w-64 rounded-md border border-zinc-700 bg-zinc-950 px-2 text-xs" value={apiBaseUrl} onChange={(event) => setApiBaseUrl(event.target.value)} />
+            <button type="submit" className="h-8 rounded-md bg-sky-600 px-3 text-xs font-medium text-white">连接</button>
+            <button type="button" onClick={() => void loadAll(savedBaseUrl, symbol, interval)} className="h-8 rounded-md bg-zinc-800 px-3 text-xs">刷新</button>
           </form>
-        </header>
+        </div>
+        {showAlerts && (
+          <div className="absolute right-3 top-12 z-30 w-80 rounded-lg border border-zinc-700 bg-zinc-900 p-3 text-xs shadow-xl">
+            {alertCount === 0 ? "当前没有请求错误。" : [health, candles, strategies, signals, risks, orders, order].map((item, index) => item.state === "error" && <p key={index} className="text-rose-300">{item.message}</p>)}
+          </div>
+        )}
+      </header>
 
-        <div className="grid gap-6 lg:grid-cols-2">
-          <Panel title="健康状态">
-            {health.state === "ready" ? (
-              <div className="flex items-center gap-3">
-                <span className={`h-3 w-3 rounded-full ${health.data.status === "ok" ? "bg-emerald-500" : "bg-amber-500"}`} />
-                <span className="font-medium">{health.data.status}</span>
-                <span className="text-sm text-slate-500">{health.data.environment}</span>
-              </div>
-            ) : health.state === "error" ? (
-              <p className="text-sm text-rose-600">{health.message}</p>
-            ) : (
-              <StateMessage state={health.state} />
-            )}
-          </Panel>
-
-          <Panel title="K 线数据">
-            <form className="mb-4 grid gap-3 sm:grid-cols-3" onSubmit={(event) => event.preventDefault()}>
-              <label className="text-sm">
-                <span className="mb-1 block">交易对</span>
-                <input className="w-full rounded-md border border-slate-300 px-3 py-2" value={symbol} onChange={(event) => setSymbol(event.target.value.toUpperCase())} />
-              </label>
-              <label className="text-sm">
-                <span className="mb-1 block">周期</span>
-                <select className="w-full rounded-md border border-slate-300 px-3 py-2" value={interval} onChange={(event) => setInterval(event.target.value)}>
-                  <option value="1m">1m</option>
-                  <option value="5m">5m</option>
-                  <option value="15m">15m</option>
-                  <option value="1h">1h</option>
-                  <option value="4h">4h</option>
-                  <option value="1d">1d</option>
-                </select>
-              </label>
-              <button type="button" className="self-end rounded-md bg-slate-900 px-4 py-2 text-sm text-white" onClick={() => void loadCandles(savedBaseUrl, symbol, interval)}>
-                刷新
+      <main className="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_310px] gap-2 p-2">
+        <Card title="市场">
+          <div className="h-full overflow-auto">
+            {marketRows.map((row) => (
+              <button key={row.symbol} type="button" onClick={() => setSymbol(row.symbol)} className={`flex w-full items-center justify-between px-3 py-2 text-left text-sm hover:bg-zinc-800 ${row.symbol === symbol ? "bg-zinc-800" : ""}`}>
+                <span className="flex items-center gap-2">
+                  <span aria-hidden onClick={(event) => {
+                    event.stopPropagation();
+                    setFavorites((current) => current.includes(row.symbol) ? current.filter((item) => item !== row.symbol) : [...current, row.symbol]);
+                  }} className="cursor-pointer text-xs">{row.favorite ? "★" : "☆"}</span>
+                  {row.symbol}
+                </span>
+                <span className="text-xs text-zinc-400">{row.price ? row.price.toLocaleString("zh-CN", { maximumFractionDigits: 2 }) : "—"}</span>
               </button>
-            </form>
-            {candles.state === "ready" ? (
-              <div className="max-h-80 overflow-auto">
-                <table className="w-full text-left text-sm">
-                  <thead><tr className="text-slate-500"><th>时间</th><th>开</th><th>高</th><th>低</th><th>收</th></tr></thead>
-                  <tbody>
-                    {candles.data.map((candle) => (
-                      <tr key={candle.open_time} className="border-t border-slate-100">
-                        <td>{new Date(candle.open_time).toLocaleString()}</td>
-                        <td>{candle.open}</td>
-                        <td>{candle.high}</td>
-                        <td>{candle.low}</td>
-                        <td>{candle.close}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : candles.state === "error" ? (
-              <p className="text-sm text-rose-600">{candles.message}</p>
-            ) : (
-              <StateMessage state={candles.state} />
-            )}
-          </Panel>
+            ))}
+          </div>
+        </Card>
 
-          <Panel title="订单结果">
-            <div className="mb-4 flex gap-2">
-              {(["submit", "cancel", "query"] as OrderAction[]).map((action) => (
-                <button key={action} type="button" className={`rounded-md px-3 py-1.5 text-sm ${orderAction === action ? "bg-slate-900 text-white" : "bg-slate-100"}`} onClick={() => setOrderAction(action)}>
-                  {action === "submit" ? "下单" : action === "cancel" ? "撤单" : "查询"}
-                </button>
+        <div className="grid min-h-0 grid-rows-[minmax(0,1fr)_auto] gap-2">
+          <div className="flex min-h-0 flex-col rounded-lg border border-zinc-800 bg-zinc-900/80">
+            <div className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800 px-3">
+              <div className="flex items-center gap-3 text-sm">
+                <span className="font-semibold">{symbol}</span>
+                <span className="font-medium">{latest ? Number(latest.close).toLocaleString("zh-CN", { maximumFractionDigits: 2 }) : "—"}</span>
+                <span className={changePercent >= 0 ? "text-emerald-400" : "text-rose-400"}>{changePercent >= 0 ? "+" : ""}{changePercent.toFixed(2)}%</span>
+              </div>
+              <div className="flex items-center gap-1">
+                {INTERVALS.map((item) => (
+                  <button key={item} type="button" onClick={() => setInterval(item)} className={`rounded px-2 py-1 text-xs ${interval === item ? "bg-sky-600 text-white" : "text-zinc-400 hover:bg-zinc-800"}`}>{item}</button>
+                ))}
+              </div>
+            </div>
+            {candles.state === "ready" ? (
+              <div ref={chartContainerRef} className="min-h-0 flex-1" />
+            ) : candles.state === "error" ? (
+              <div className="flex flex-1 items-center justify-center text-sm text-rose-300">{candles.message}</div>
+            ) : (
+              <LoadBlock state={candles.state} empty={candles.state === "empty" ? candles.message : undefined} />
+            )}
+          </div>
+
+          <section className="h-56 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/80">
+            <div className="flex h-9 items-center gap-1 border-b border-zinc-800 px-2 text-xs">
+              {([["orders", "订单"], ["fills", "成交"], ["signals", "信号"], ["risks", "风险"], ["logs", "日志"]] as [BottomTab, string][]).map(([key, label]) => (
+                <button key={key} type="button" onClick={() => setBottomTab(key)} className={`rounded px-2 py-1 ${bottomTab === key ? "bg-zinc-800 text-white" : "text-zinc-400"}`}>{label}</button>
               ))}
             </div>
-            <form className="grid gap-3 sm:grid-cols-2" onSubmit={(event) => { event.preventDefault(); void runOrder(orderAction); }}>
-              {orderAction === "submit" ? (
-                <>
-                  <label className="text-sm">
-                    <span className="mb-1 block">数量</span>
-                    <input required className="w-full rounded-md border border-slate-300 px-3 py-2" value={orderQuantity} onChange={(event) => setOrderQuantity(event.target.value)} />
-                  </label>
-                  <label className="text-sm">
-                    <span className="mb-1 block">限价（空为市价）</span>
-                    <input className="w-full rounded-md border border-slate-300 px-3 py-2" value={orderPrice} onChange={(event) => setOrderPrice(event.target.value)} />
-                  </label>
-                </>
-              ) : (
-                <label className="text-sm sm:col-span-2">
-                  <span className="mb-1 block">订单 ID</span>
-                  <input required className="w-full rounded-md border border-slate-300 px-3 py-2" value={orderId} onChange={(event) => setOrderId(event.target.value)} />
-                </label>
+            <div className="h-[calc(100%-2.25rem)] overflow-auto">
+              {bottomTab === "orders" && (orders.state === "ready" ? (
+                <DataTable headings={["订单 ID", "状态", "数量", "均价", "原因"]}>
+                  {orders.data.map((item) => (
+                    <tr key={item.order_id}>
+                      <td className="break-all px-3 py-2">{item.order_id}</td><td className="px-3 py-2">{item.status}</td><td className="px-3 py-2">{number(item.filled_quantity)}</td><td className="px-3 py-2">{number(item.average_fill_price)}</td><td className="px-3 py-2">{item.reason ?? "—"}</td>
+                    </tr>
+                  ))}
+                </DataTable>
+              ) : orders.state === "error" ? <p className="p-3 text-xs text-rose-300">{orders.message}</p> : <LoadBlock state={orders.state} empty={orders.state === "empty" ? orders.message : undefined} />)}
+              {bottomTab === "fills" && <LoadBlock state="empty" empty="成交接口就绪后展示" />}
+              {bottomTab === "signals" && (signals.state === "ready" ? (
+                <DataTable headings={["时间", "策略", "交易对", "动作", "原因"]}>
+                  {signals.data.map((item, index) => (
+                    <tr key={`${item.created_at}-${index}`}><td className="px-3 py-2">{formatDate(item.created_at)}</td><td className="px-3 py-2">{item.strategy_id}</td><td className="px-3 py-2">{item.symbol}</td><td className="px-3 py-2">{item.action}</td><td className="px-3 py-2">{item.reason}</td></tr>
+                  ))}
+                </DataTable>
+              ) : signals.state === "error" ? <p className="p-3 text-xs text-rose-300">{signals.message}</p> : <LoadBlock state={signals.state} empty={signals.state === "empty" ? signals.message : undefined} />)}
+              {bottomTab === "risks" && (risks.state === "ready" ? (
+                <DataTable headings={["时间", "级别", "规则", "信息"]}>
+                  {risks.data.map((item) => (
+                    <tr key={item.id}><td className="px-3 py-2">{formatDate(item.created_at)}</td><td className="px-3 py-2">{item.level}</td><td className="px-3 py-2">{item.rule}</td><td className="px-3 py-2">{item.message}</td></tr>
+                  ))}
+                </DataTable>
+              ) : risks.state === "error" ? <p className="p-3 text-xs text-rose-300">{risks.message}</p> : <LoadBlock state={risks.state} empty={risks.state === "empty" ? risks.message : undefined} />)}
+              {bottomTab === "logs" && (
+                <div className="p-2 font-mono text-xs">
+                  {logs.length === 0 ? <p className="py-6 text-center text-zinc-500">暂无日志</p> : logs.map((entry, index) => (
+                    <p key={`${entry.time}-${index}`} className={entry.level === "error" ? "text-rose-300" : "text-zinc-400"}>{formatDate(entry.time)} · {entry.message}</p>
+                  ))}
+                </div>
               )}
-              <button type="submit" className="rounded-md bg-blue-600 px-4 py-2 text-sm text-white sm:col-span-2">执行</button>
-            </form>
-            {order.state === "ready" ? (
-              <dl className="mt-5 grid grid-cols-2 gap-3 text-sm">
-                <dt>订单 ID</dt><dd className="break-all">{order.data.order_id}</dd>
-                <dt>状态</dt><dd>{order.data.status}</dd>
-                <dt>已成交数量</dt><dd>{format(order.data.filled_quantity)}</dd>
-                <dt>均价</dt><dd>{format(order.data.average_fill_price)}</dd>
-                <dt>原因</dt><dd>{format(order.data.reason)}</dd>
-              </dl>
-            ) : order.state === "error" ? (
-              <p className="mt-5 text-sm text-rose-600">{order.message}</p>
-            ) : (
-              <div className="mt-5"><StateMessage state={order.state} /></div>
-            )}
-          </Panel>
+            </div>
+          </section>
         </div>
-      </div>
-    </main>
+
+        <div className="grid min-h-0 grid-rows-[auto_auto_minmax(0,1fr)] gap-2">
+          <Card title="下单">
+            <div className="grid grid-cols-2 gap-2 p-3">
+              {(["buy", "sell"] as Side[]).map((item) => (
+                <button key={item} type="button" onClick={() => setSide(item)} className={`h-8 rounded text-sm font-medium ${side === item ? (item === "buy" ? "bg-emerald-600 text-white" : "bg-rose-600 text-white") : "bg-zinc-800 text-zinc-400"}`}>{item === "buy" ? "买入" : "卖出"}</button>
+              ))}
+              {(["limit", "market"] as OrderType[]).map((item) => (
+                <button key={item} type="button" onClick={() => setOrderType(item)} className={`h-7 rounded text-xs ${orderType === item ? "bg-zinc-700 text-white" : "bg-zinc-800 text-zinc-400"}`}>{item === "limit" ? "限价" : "市价"}</button>
+              ))}
+              <label className="col-span-2 text-xs text-zinc-400">
+                <span className="mb-1 block">价格 {orderType === "market" && "（市价自动填充）"}</span>
+                <input disabled={orderType === "market"} className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2 text-sm disabled:opacity-50" value={orderType === "market" ? "" : price} onChange={(event) => setPrice(event.target.value)} placeholder={latest?.close ?? "0"} />
+              </label>
+              <label className="col-span-2 text-xs text-zinc-400">
+                <span className="mb-1 block">数量</span>
+                <input className="h-8 w-full rounded border border-zinc-700 bg-zinc-950 px-2 text-sm" value={quantity} onChange={(event) => setQuantity(event.target.value)} />
+              </label>
+              <div className="col-span-2 grid grid-cols-4 gap-1">
+                {[0.1, 0.25, 0.5, 1].map((ratio) => (
+                  <button key={ratio} type="button" className="h-7 rounded bg-zinc-800 text-xs" onClick={() => setQuantity(((PAPER_BALANCE * ratio) / Math.max(unitPrice || Number(latest?.close || 1), Number.EPSILON)).toFixed(4))}>{ratio * 100}%</button>
+                ))}
+              </div>
+              <p className="col-span-2 text-xs text-zinc-400">预估金额：<span className="text-zinc-200">{estimate.toLocaleString("zh-CN", { maximumFractionDigits: 2 })} USDT</span></p>
+              <button type="button" className={`col-span-2 h-9 rounded text-sm font-semibold ${side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} onClick={() => setPendingOrder({ side, type: orderType, quantity, price })}>确认 {side === "buy" ? "买入" : "卖出"}</button>
+              {order.state === "ready" && <p className="col-span-2 rounded bg-emerald-500/10 px-2 py-1 text-xs text-emerald-300">订单 {order.data.status} · {order.data.order_id}</p>}
+              {order.state === "error" && <p className="col-span-2 rounded bg-rose-500/10 px-2 py-1 text-xs text-rose-300">{order.message}</p>}
+            </div>
+          </Card>
+
+          <Card title="撤单 / 查询">
+            <form className="flex gap-2 p-3" onSubmit={(event) => { event.preventDefault(); void runOrderControl("query"); }}>
+              <input className="h-8 min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 text-xs" value={orderId} onChange={(event) => setOrderId(event.target.value)} placeholder="订单 ID" />
+              <button type="submit" className="h-8 rounded bg-zinc-800 px-2 text-xs">查询</button>
+              <button type="button" className="h-8 rounded bg-amber-600 px-2 text-xs" onClick={() => void runOrderControl("cancel")}>撤单</button>
+            </form>
+          </Card>
+
+          <Card title="策略状态">
+            <div className="h-full overflow-auto p-2 text-xs">
+              {strategies.state === "ready" ? strategies.data.map((item) => (
+                <div key={item.id} className="mb-2 rounded border border-zinc-800 p-2">
+                  <div className="flex justify-between"><span className="font-medium">{item.name}</span><span className={item.status === "running" ? "text-emerald-400" : "text-zinc-400"}>{item.status}</span></div>
+                  <p className="mt-1 text-zinc-400">{item.symbol}</p>
+                  <p className="text-zinc-500">{Object.entries(item.parameters ?? {}).map(([key, value]) => `${key}=${value}`).join(" · ")}</p>
+                </div>
+              )) : strategies.state === "error" ? <p className="p-3 text-xs text-rose-300">{strategies.message}</p> : <LoadBlock state={strategies.state} empty={strategies.state === "empty" ? strategies.message : undefined} />}
+            </div>
+          </Card>
+        </div>
+      </main>
+
+      {pendingOrder && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true">
+          <div className="w-80 rounded-lg border border-zinc-700 bg-zinc-900 p-4">
+            <h2 className="text-base font-semibold">二次确认</h2>
+            <p className="mt-3 text-sm text-zinc-300">{pendingOrder.side === "buy" ? "买入" : "卖出"} {symbol}</p>
+            <dl className="mt-3 space-y-1 text-xs text-zinc-400">
+              <div className="flex justify-between"><dt>类型</dt><dd>{pendingOrder.type === "limit" ? "限价" : "市价"}</dd></div>
+              <div className="flex justify-between"><dt>数量</dt><dd>{pendingOrder.quantity}</dd></div>
+              <div className="flex justify-between"><dt>价格</dt><dd>{pendingOrder.type === "limit" ? pendingOrder.price || "—" : "市价"}</dd></div>
+              <div className="flex justify-between"><dt>预估</dt><dd>{estimate.toFixed(2)} USDT</dd></div>
+            </dl>
+            <p className="mt-3 rounded bg-amber-500/10 px-2 py-1 text-xs text-amber-300">订单将提交到当前后端环境，请核对后再确认。</p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button type="button" className="h-8 rounded bg-zinc-800 text-sm" onClick={() => setPendingOrder(null)}>取消</button>
+              <button type="button" className={`h-8 rounded text-sm text-white ${pendingOrder.side === "buy" ? "bg-emerald-600" : "bg-rose-600"}`} disabled={order.state === "loading"} onClick={() => void executeOrder(pendingOrder)}>{order.state === "loading" ? "提交中" : "确认下单"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

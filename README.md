@@ -33,9 +33,9 @@ uv run uvicorn app.main:app --reload
 
 Open `http://127.0.0.1:8000/health` to verify the service, and `/docs` for the generated API schema.
 
-## Dashboard prototype
+## Dashboard terminal
 
-The lightweight frontend lives in `dashboard/`. Start the backend first, then run:
+The dark trading-terminal frontend lives in `dashboard/`. Start the backend first, then run:
 
 ```bash
 cd dashboard
@@ -43,7 +43,11 @@ npm install
 npm run dev
 ```
 
-Open the printed Vite URL, enter the backend API Base URL (default: `http://127.0.0.1:8000`), and press **连接**. The value is persisted in `localStorage`.
+Open the printed Vite URL. The dashboard defaults to the same-origin path `/api/v1`, and Vite proxies it (plus `/health`) to `http://127.0.0.1:8000`. Set `VITE_BACKEND_ORIGIN` before starting Vite to point the dev proxy at another backend origin.
+
+The API Base URL can also be changed in the header and is persisted in `localStorage`. Press **连接** to save it, then **刷新** to reload health, candles, orders, strategy, signal, and risk data.
+
+During development, browser requests use the Vite proxy, so cross-origin CORS errors are avoided for local integration. For a separately deployed frontend, the backend must still expose CORS middleware for that origin.
 
 > CORS: when calling the dashboard from another origin, configure FastAPI CORS middleware before production integration.
 
@@ -56,6 +60,7 @@ npm run build
 ## Market data
 
 - `GET /api/v1/market/candles?symbol=BTCUSDT&interval=1m&limit=500` fetches Binance spot candles through the adapter.
+- The terminal uses `limit=180`, renders candlesticks and volume with `lightweight-charts`, and supports period switching, crosshair, zoom, and fit-to-content.
 - Add `persist=true` to upsert the returned candles into PostgreSQL.
 - `GET /api/v1/market/candles/stored?symbol=BTCUSDT&interval=1m` queries persisted candles.
 - Interval values follow Binance formats such as `1m`, `1h`, and `1d`.
