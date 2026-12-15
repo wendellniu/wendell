@@ -187,7 +187,7 @@ def open_auto_position(request: AutoOpenRequest) -> dict:
             "recommended_amount": signal.recommended_amount,
             "reasons": signal.reasons,
         },
-        "position": position.__dict__,
+        "position": _json_ready(position),
     }
 
 
